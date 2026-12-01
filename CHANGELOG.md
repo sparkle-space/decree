@@ -1,8 +1,10 @@
 # Changelog
 
-decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.3.0` to take patches only.
+decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.4.0` to take patches only.
 
 ## Unreleased
+
+## 0.4.0 (2026-12-01)
 
 New public API in `Decree.Query`, so this is a minor release. Nothing is removed or changed: an application on 0.3.x compiles and runs as before, and no store schema changes.
 
