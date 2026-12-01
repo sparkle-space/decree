@@ -72,17 +72,22 @@ defmodule MyApp.AccountRegistered do
   @derive Jason.Encoder
   defstruct [:account_id, :handle]
 
+  # The one derivation of the tag: the event is tagged with it, and the rule probes it.
+  def handle_tag(handle), do: "handle:" <> handle
+
   defimpl Decree.Event.Tags do
-    def tags(%{handle: handle}, _context), do: {:ok, ["handle:" <> handle]}
+    def tags(%{handle: handle}, _context), do: {:ok, [MyApp.AccountRegistered.handle_tag(handle)]}
   end
 end
 
 defmodule MyApp.UniqueHandle do
   use Decree.Decision.Rule
 
+  import Decree.Query
+
   @impl Decree.Decision.Rule
   def query(%MyApp.RegisterAccount{handle: handle}, _tag_context) do
-    [[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:" <> handle]]]
+    [types([MyApp.AccountRegistered]) |> probe(MyApp.AccountRegistered.handle_tag(handle))]
   end
 end
 
@@ -174,6 +179,8 @@ defmodule MyApp.Welcome do
 end
 ```
 
+`MyApp.UniqueHandle` builds its item with `Decree.Query`. `types/1` takes the event module and names it as the event is stored, and raises for a module that names no event. `probe/2` makes the handle's tag the item's first, the one the index searches. The tag comes from the event's own derivation, `handle_tag/1`, so the rule reads what the event writes. What it builds is the item written by hand, `[[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:" <> handle]]]`, and an item written that way works as well.
+
 Create the store's database and tables, then start `MyApp.App` and `MyApp.Welcome` under your application's supervisor:
 
 ```bash
@@ -257,7 +264,7 @@ The first argument is `false` because `MyApp.Account` declares no command window
 One OTP application, `:decree`, in two layers:
 
 - **Store** (`Decree.Store`, `Decree.Store.*`, `Mix.Decree.Store`, `Mix.Tasks.Decree.Store.*`; `lib/decree/store/`, `lib/mix/decree/`, `lib/mix/tasks/decree.store.*`): the Postgres event store. Streams, append with expected version, snapshots, persistent and transient subscriptions with acknowledgement and partitioning, schemas (prefixes), and the Mix tasks `decree.store.create`, `decree.store.init`, `decree.store.drop`, `decree.store.migrate` and `decree.store.migrations`.
-- **Framework** (`Decree`, `Decree.*` outside `Decree.Store`): applications, command routing and dispatch, aggregates, decisions (`Decree.Decision`), event handlers, middleware, `Decree.EventStore`, the facade an application reaches its `Decree.Store` module through (named by `event_store: [event_store: MyApp.EventStore]`), and Ecto read-model projections (`Decree.Projections.Ecto`), and the Mix task `decree.verify.eventless` (`Mix.Tasks.Decree.Verify.Eventless` over `Decree.Verify.Eventless`).
+- **Framework** (`Decree`, `Decree.*` outside `Decree.Store`): applications, command routing and dispatch, aggregates, decisions (`Decree.Decision`), the query item builder (`Decree.Query`), event handlers, middleware, `Decree.EventStore`, the facade an application reaches its `Decree.Store` module through (named by `event_store: [event_store: MyApp.EventStore]`), and Ecto read-model projections (`Decree.Projections.Ecto`), and the Mix task `decree.verify.eventless` (`Mix.Tasks.Decree.Verify.Eventless` over `Decree.Verify.Eventless`).
 
 `mix decree.verify.eventless --router MyApp.Router` fails on any routed handler arm that can accept a command without appending an event: an aggregate handler answering `[]`, `nil`, `:ok`, `{:ok, []}` or `{:ok, nil}`, which the aggregate accepts with no events, and a decision's `decide/2` answering those or `{:streams, []}`, which a dispatch refuses at runtime. It reads each router's registry (`__route__/1` names every routed module and function), walks their source under the project's `elixirc_paths` without compiling or loading it, and reports what it cannot classify as a finding too. It has no allow-list and no waiver; `--router` repeats, and `--no-compile` skips `mix compile`. `Decree.Verify.Eventless` documents the shapes, what the walk follows and its stated residuals.
 
