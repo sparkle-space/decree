@@ -179,7 +179,7 @@ defmodule MyApp.Welcome do
 end
 ```
 
-`MyApp.UniqueHandle` builds its item with `Decree.Query`. `types/1` takes the event module and names it as the event is stored, and raises for a module that names no event. `probe/2` makes the handle's tag the item's first, the one the index searches. The tag comes from the event's own derivation, `handle_tag/1`, so the rule reads what the event writes. What it builds is the item written by hand, `[[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:" <> handle]]]`, and an item written that way works as well.
+`MyApp.UniqueHandle` builds its item with `Decree.Query`. `types/1` takes the event module and names it as the event is stored, and raises for a module that is not loaded or defines no struct. `probe/2` makes the handle's tag the item's first, the one the index searches. The tag comes from the event's own derivation, `handle_tag/1`, so the rule reads what the event writes. What it builds is the item written by hand, `[[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:" <> handle]]]`, and an item written that way works as well.
 
 Create the store's database and tables, then start `MyApp.App` and `MyApp.Welcome` under your application's supervisor:
 

@@ -15,7 +15,7 @@ New public API in `Decree.Query`, so this is a minor release. Nothing is removed
 
 ### Upgrading from 0.3.x
 
-Move to `~> 0.4.0`; nothing else is required. Items written by hand, as keyword lists or maps, stay accepted everywhere. To adopt the builder, `import Decree.Query` in a rule or a decision and replace each item: `[types: ["Elixir.MyApp.Event"], tags: [first | rest], key: key]` becomes `types([MyApp.Event]) |> probe(first) |> tags(rest) |> key(key)`, which builds the same item. Take the probe from the derivation your event's `Decree.Event.Tags` implementation uses, not from a kind and a value put together in the query. A test that calls your `query/2` now fails on a module that names no event.
+Move to `~> 0.4.0`; nothing else is required. Items written by hand, as keyword lists or maps, stay accepted everywhere. To adopt the builder, `import Decree.Query` in a rule or a decision and replace each item: `[types: ["Elixir.MyApp.Event"], tags: [first | rest], key: key]` becomes `types([MyApp.Event]) |> probe(first) |> tags(rest) |> key(key)`, which builds the same item: the type is the name your configured type provider gives the module, which is `"Elixir.MyApp.Event"` under the default one. Build items in `query/2` and `followup_query/3`; `create:` on `use Decree.Decision`, read at compile time, keeps its items written by hand. Take the probe from the derivation your event's `Decree.Event.Tags` implementation uses, not from a kind and a value put together in the query. A test that calls your `query/2` now fails on a module that names no event.
 
 ## 0.3.0 (2026-11-23)
 

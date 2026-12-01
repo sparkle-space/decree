@@ -23,7 +23,12 @@ defmodule Decree.Query do
   default), the name the event is stored under. A module that is not loaded, or that defines no
   struct, raises an `ArgumentError` when the item is built, before anything is read: a typo
   fails the first test that builds the item, where a type string written by hand matches
-  nothing and fails no test.
+  nothing and fails no test. decree has no mark of an event module, so a struct that is never
+  stored, a command's for one, passes and matches nothing, as its name written by hand would.
+
+  The builder runs when it is called, so call it where the items are answered: in `query/2` and
+  `followup_query/3`. An option read when a module compiles, such as `create:` on
+  `use Decree.Decision`, takes the item written by hand.
 
   ## The probe
 
@@ -62,8 +67,8 @@ defmodule Decree.Query do
         [types: ["Elixir.MyApp.UserRegistered"], tags: ["email:key2:bb"], key: :email]
       ]
 
-  A `for` over no tags answers `[]`, which a rule reads as nothing to check and a decision
-  refuses.
+  A `for` over no tags answers `[]`. From `query/2`, a rule reads it as nothing to check, and a
+  decision refuses it unless it is a create. From `followup_query/3` it skips the second read.
 
   ## Rule and decision options
 
@@ -73,8 +78,8 @@ defmodule Decree.Query do
 
   ## What the builder refuses
 
-  It raises an `ArgumentError` for an argument of the wrong shape: a module that names no event,
-  an empty `types/1` list, a tag that is not a string, a second `types/1`, probe, `key/2` or
+  It raises an `ArgumentError` for an argument of the wrong shape: a module that is not loaded
+  or defines no struct, an empty `types/1` list, a tag that is not a string, a second `types/1`, probe, `key/2` or
   `replay/1` on one item, tags before the probe, and an item it did not build that is not a
   keyword list of `:types`, `:tags`, `:key` and `:replay`. Raised in `query/2` or
   `followup_query/3`, that is a raise in the callback, answered as any raise there is.
@@ -138,7 +143,7 @@ defmodule Decree.Query do
   Makes `tag` the first tag of `item`, the one the index searches.
 
   Raises an `ArgumentError` for a tag that is not a string, and for an item that already names
-  a tag: its first tag is its probe.
+  a tag: its first tag is its probe. An item written by hand with `tags: []` has no probe yet.
   """
   @spec probe(item(), String.t()) :: item()
   def probe(item, tag) do
@@ -148,12 +153,18 @@ defmodule Decree.Query do
       raise ArgumentError, "a probe is a finished tag, a string, got: #{inspect(tag)}"
     end
 
-    if Map.has_key?(fields, :tags) do
-      raise ArgumentError,
-            "the item already has its probe, #{inspect(hd(fields.tags))}: name one probe per item"
-    end
+    case fields do
+      %{tags: [probe | _rest]} ->
+        raise ArgumentError,
+              "the item already has its probe, #{inspect(probe)}: name one probe per item"
 
-    emit(Map.put(fields, :tags, [tag]))
+      %{tags: tags} when tags != [] ->
+        raise ArgumentError, "the item's tags are not a list of tags, got: #{inspect(tags)}"
+
+      # No tags, or `tags: []` written by hand: no probe yet, as `tags/2` reads it.
+      _no_probe ->
+        emit(Map.put(fields, :tags, [tag]))
+    end
   end
 
   @doc """
