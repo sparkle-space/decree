@@ -131,6 +131,13 @@ defmodule Decree.QueryTest do
         [types: [read_type()], tags: ["a:1"]] |> Query.probe("b:1")
       end
     end
+
+    test "take a hand-written item with an empty tag list as one with no probe, as tags/2 does" do
+      item = [types: [read_type()], tags: []]
+
+      assert Query.probe(item, "a:1") == [types: [read_type()], tags: ["a:1"]]
+      assert_raise ArgumentError, ~r/no probe/, fn -> Query.tags(item, ["b:1"]) end
+    end
   end
 
   describe "tags/2" do
@@ -311,7 +318,7 @@ defmodule Decree.QueryTest do
       assert parsed == DecisionRead.parse([[types: [read_type()], tags: tags, replay: true]])
     end
 
-    test "a rule's parse takes a keyed item and refuses a replay item, as by hand" do
+    test "a rule's parse takes a keyed item, and parses a replay item, as by hand" do
       keyed = Query.types([Read]) |> Query.probe("scope:s") |> Query.key(:k)
 
       replay =
