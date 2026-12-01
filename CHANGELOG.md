@@ -4,6 +4,19 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+New public API in `Decree.Query`, so this is a minor release. Nothing is removed or changed: an application on 0.3.x compiles and runs as before, and no store schema changes.
+
+- **`Decree.Query` builds query items.** A rule's or a decision's items can be built from event modules and finished tags, in place of keyword lists of type strings: `types([MyApp.AccountRegistered]) |> probe(tag)`. Each step answers the keyword-list item written by hand, so `Decree.Decision.Rule`, `Decree.Decision`, `Decree.Store.Query` and a condition take it unchanged, with the same bounds and refusals.
+  - `types/1` names each module as the configured type provider does, the name the event is stored under, and raises an `ArgumentError` for a module that is not loaded or defines no struct. A misspelt type written by hand matched nothing and failed no test.
+  - `probe/2` names the item's first tag, the one the index searches, and `tags/2` adds the tags checked per hit after it. The probe was the first tag by position, with nothing to show it was chosen. The builder takes any finished tag, and refuses no tag family: `user:<uuid>` is in the `entity` family and is as narrow a probe as there is.
+  - `key/2` and `replay/1` pass a rule's `key:` and a decision's `replay: true` through. A rule still refuses a `replay: true` item, and a decision a keyed one.
+  - A derivation that answers several tags, such as digests under a rotating key, builds one item per tag with a `for`.
+- **The README's rule builds its item with `Decree.Query`,** from the tag the event's own derivation makes, `MyApp.AccountRegistered.handle_tag/1`.
+
+### Upgrading from 0.3.x
+
+Move to `~> 0.4.0`; nothing else is required. Items written by hand, as keyword lists or maps, stay accepted everywhere. To adopt the builder, `import Decree.Query` in a rule or a decision and replace each item: `[types: ["Elixir.MyApp.Event"], tags: [first | rest], key: key]` becomes `types([MyApp.Event]) |> probe(first) |> tags(rest) |> key(key)`, which builds the same item: the type is the name your configured type provider gives the module, which is `"Elixir.MyApp.Event"` under the default one. Build items in `query/2` and `followup_query/3`; `create:` on `use Decree.Decision`, read at compile time, keeps its items written by hand. Take the probe from the derivation your event's `Decree.Event.Tags` implementation uses, not from a kind and a value put together in the query. A test that calls your `query/2` now fails on a module that names no event.
+
 ## 0.3.0 (2026-11-23)
 
 Postgrex 0.23 replaces 0.22, so this is a minor release.
