@@ -83,6 +83,7 @@ defmodule Decree.ReadmeExampleTest do
 
     Code.compile_string(block!("# lib/my_app.ex"), @readme)
 
+    readme_rule_query!()
     readme_app_test!()
 
     Decree.FrameworkStorage.reset!()
@@ -172,6 +173,28 @@ defmodule Decree.ReadmeExampleTest do
              Code.eval_string("MyApp.App.dispatch(enable)", enable: enable)
 
     assert fact_count() == 2
+  end
+
+  # The README's rule builds its item with `Decree.Query`, from the tag the event's own
+  # derivation makes, and the item is the one the README says it compiles to, written by hand.
+  defp readme_rule_query! do
+    app = block!("# lib/my_app.ex")
+
+    assert app =~ "import Decree.Query"
+
+    assert app =~
+             "types([MyApp.AccountRegistered]) |> probe(MyApp.AccountRegistered.handle_tag(handle))"
+
+    by_hand = ~S|[[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:" <> handle]]]|
+    assert File.read!(@readme) =~ by_hand
+
+    command = struct(MyApp.RegisterAccount, handle: "ada")
+
+    assert {built, _binding} =
+             Code.eval_string("MyApp.UniqueHandle.query(command, nil)", command: command)
+
+    assert {^built, _binding} = Code.eval_string(by_hand, handle: "ada")
+    assert built == [[types: ["Elixir.MyApp.AccountRegistered"], tags: ["handle:ada"]]]
   end
 
   # The README's application test, run as written on the README's application: an ExUnit
