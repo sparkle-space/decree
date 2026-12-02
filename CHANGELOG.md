@@ -14,7 +14,7 @@ New public API in `Decree.Decision`, so the next release is a minor. Nothing is 
   - `Decree.Decision.Assertions` takes each given event of such a decision as `{event, keys}` and raises an `ArgumentError` on a bare one, and on `{event, keys}` given to a decision on `evolve/2`. With no items and no prepared tags it folds no new event of such a decision: `returning: :aggregate_state` raises an `ArgumentError`, and `assert_decides/5` answers `:ok`.
 - **A `Decree.Decision.Rule` that defines a public `evolve/3` builds with a warning.** A rule never folds: its keys reach the aggregate's `execute/2` in `matched_keys`, and nothing calls the function.
 
-### Upgrading from 0.4.x
+### Upgrading from 0.5.x
 
 Nothing is required. To key a decision's items, replace its `evolve/2` with `evolve/3` and add `key:` to the items whose matches the fold has to tell apart (`Decree.Query.key/2` builds one). Its `Decree.Decision.Assertions` tests then give each event as `{event, keys}`, and check the state a dispatch returns rather than `returning: :aggregate_state`.
 
