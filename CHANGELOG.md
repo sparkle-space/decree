@@ -4,7 +4,7 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
-New public API in `Decree.Decision`, so the next release is a minor. Nothing is removed or changed: a decision on `evolve/2` compiles and answers as before, and no store schema changes.
+New public API in `Decree.Decision`, so the next release is a minor. Nothing is removed: a decision on `evolve/2` compiles and answers as before, and no store schema changes. One thing is stricter: a decision defining neither fold, which built with a warning and raised on its first fold, now fails the build.
 
 - **A decision may key its items, and fold with the keys.** A decision that defines `evolve(state, event, matched_keys)` in place of `evolve/2` may give its items a `key:`, as a `Decree.Decision.Rule` does. Each event it folds comes with the keys of its own items that matched it, each once, in item order, the first read's before the follow-up's, and `[]` when only unkeyed items matched: the `matched_keys` a rule gives `execute/2`. A key never reaches the store, the condition, the bounds, the index check, the required tags, the digest comparison or telemetry. A decision on `evolve/2` still refuses a keyed item with `{:error, :invalid_query}`, as 0.4.0 says.
   - A decision defines exactly one of the two as a public function: the build fails on both, on neither, and on an `evolve/3` with a default argument, which defines both. `__decision__/0` says which, as `evolve_keys?`.
