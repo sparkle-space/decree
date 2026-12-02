@@ -7,6 +7,24 @@ defmodule Decree.Store.Subscriptions do
 
   def subscribe_to_stream(subscriber, opts \\ []), do: subscribe(subscriber, opts, true)
 
+  @doc """
+  Checks a subscription's `query:` option, the stored event types its catch-up read reads
+  (sparkle-space/sparklespace#9636): absent, or a list of strings on `$all`. Anything else,
+  or a query on a single stream, is `{:error, :invalid_query}`.
+  """
+  def validate_query(stream_uuid, opts) do
+    case Keyword.fetch(opts, :query) do
+      :error ->
+        :ok
+
+      {:ok, types} when stream_uuid == "$all" and is_list(types) ->
+        if Enum.all?(types, &is_binary/1), do: :ok, else: {:error, :invalid_query}
+
+      {:ok, _types} ->
+        {:error, :invalid_query}
+    end
+  end
+
   defp subscribe(subscriber, opts, retry?) do
     case SubscriptionsSupervisor.start_subscription(opts) do
       {:ok, subscription} ->

@@ -120,6 +120,21 @@ defmodule Decree.Store.Streams.Stream do
     end
   end
 
+  # The catch-up read of a `$all` subscription with `query:` (sparkle-space/sparklespace#9636):
+  # the events of the stored `types` after `after_position`, at most `count`, read in one
+  # statement. Answers `{:ok, events, pending}` as `read_stream_forward_known/5` does,
+  # deserialized up to the first event it must hold before.
+  def read_query_forward_known(conn, types, after_position, count, opts) do
+    {serializer, opts} = Keyword.pop(opts, :serializer)
+
+    with {:ok, _head, recorded_events} <-
+           Storage.read_query_subscription(conn, types, after_position, count, opts) do
+      {events, pending} = RecordedEvent.deserialize_until_hold(recorded_events, serializer)
+
+      {:ok, events, pending}
+    end
+  end
+
   # The type of the event at `event_number` in the stream, read without deserializing it:
   # `{:ok, type}`, `{:ok, nil}` when there is no such event, or `{:error, reason}`.
   def read_event_type(conn, stream_uuid, event_number, opts) do

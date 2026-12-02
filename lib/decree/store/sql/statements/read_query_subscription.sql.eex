@@ -1,0 +1,77 @@
+<%!--
+  The catch-up read of a `$all` subscription with `query:` (sparkle-space/sparklespace#9636).
+  One plain statement, so one snapshot under READ COMMITTED: the rows and `$all`'s head agree.
+  It takes no lock. `$1` is the subscription's stored types, `$2` the position the read starts
+  after, `$3` the most rows it returns.
+
+  `hits` is `query_positions.sql.eex`'s types-only arm, word for word in its probe: one probe
+  of `event_types`' primary key per type, cut at `$3`, with the `stream_events` check that
+  drops a row whose `$all` row is gone, fenced by `OFFSET 0`. The per-probe limit is sound for
+  the reason that file gives. Unlike `read_query.sql.eex` it refuses no deletable type: a
+  subscription is not a decision, and an unfiltered one delivers those events too.
+
+  The fetch is one lateral per hit, fenced by `OFFSET 0`, as `read_query.sql.eex` fetches.
+--%>
+WITH head AS MATERIALIZED (
+  SELECT stream_version AS position
+  FROM "<%= schema %>".streams
+  WHERE stream_id = 0
+),
+hits AS (
+  SELECT hit.position
+  FROM unnest($1::text[]) AS probe (event_type)
+  CROSS JOIN LATERAL (
+    SELECT e1.position
+    FROM "<%= schema %>".event_types e1
+    WHERE e1.event_type = probe.event_type COLLATE "C"
+      AND e1.position > $2::bigint
+      AND EXISTS (
+        SELECT 1
+        FROM "<%= schema %>".stream_events se
+        WHERE se.stream_id = 0 AND se.stream_version = e1.position
+        OFFSET 0
+      )
+    ORDER BY e1.position ASC
+    LIMIT $3::bigint
+  ) AS hit
+  ORDER BY hit.position ASC
+  LIMIT $3::bigint
+),
+matches AS (
+  SELECT
+    hits.position,
+    f.event_id,
+    f.stream_uuid,
+    f.original_stream_version,
+    f.event_type,
+    f.correlation_id,
+    f.causation_id,
+    f.data,
+    f.metadata,
+    f.created_at
+  FROM hits
+  CROSS JOIN LATERAL (
+    SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
+      e.correlation_id, e.causation_id, e.data, e.metadata, e.created_at
+    FROM "<%= schema %>".stream_events se
+    INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
+    INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
+    WHERE se.stream_id = 0 AND se.stream_version = hits.position
+    OFFSET 0
+  ) AS f
+)
+SELECT
+  head.position,
+  matches.position,
+  matches.event_id,
+  matches.stream_uuid,
+  matches.original_stream_version,
+  matches.event_type,
+  matches.correlation_id,
+  matches.causation_id,
+  matches.data,
+  matches.metadata,
+  matches.created_at
+FROM head
+LEFT JOIN matches ON true
+ORDER BY matches.position ASC;

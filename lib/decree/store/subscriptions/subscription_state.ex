@@ -14,6 +14,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionState do
     :subscription_name,
     :subscription_id,
     :selector,
+    # A `$all` subscription's `query:`, the stored types its catch-up read reads, or `nil` to
+    # read every event (sparkle-space/sparklespace#9636).
+    :query,
     :mapper,
     :max_size,
     :partition_by,

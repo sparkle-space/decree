@@ -480,6 +480,7 @@ defmodule Decree.Store do
           | {:concurrency_limit, pos_integer()}
           | {:max_size, pos_integer()}
           | {:partition_by, (Decree.Store.RecordedEvent.t() -> any())}
+          | {:query, [String.t()]}
           | {:start_from, :origin | :current | non_neg_integer()}
           | {:timeout, timeout()}
           | {:transient, boolean()}
@@ -738,7 +739,8 @@ defmodule Decree.Store do
 
         {start_from, opts} = Keyword.pop(opts, :start_from, :origin)
 
-        with {:ok, start_from} <-
+        with :ok <- Subscriptions.validate_query(stream_uuid, opts),
+             {:ok, start_from} <-
                Stream.start_from(conn, stream_uuid, start_from,
                  schema: schema,
                  timeout: query_timeout

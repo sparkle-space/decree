@@ -27,6 +27,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
         start_from: opts[:start_from] || 0,
         mapper: opts[:mapper],
         selector: opts[:selector],
+        query: opts[:query],
         partition_by: opts[:partition_by],
         buffer_size: opts[:buffer_size] || 1,
         checkpoint_after: opts[:checkpoint_after] || 0,
@@ -905,6 +906,22 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     next_state(:catching_up, data)
   end
 
+  # A `$all` subscription with `query:` reads only the events of its types
+  # (sparkle-space/sparklespace#9636).
+  def catch_up_from_stream(%SubscriptionState{queue_size: 0, query: types} = data)
+      when is_list(types) do
+    %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
+
+    case read_query_forward(data) do
+      {:ok, events, pending} ->
+        %SubscriptionState{data | catch_up_failures: 0}
+        |> caught_up(events, pending, last_sent, last_received)
+
+      {:error, reason} ->
+        hold_catch_up(data, reason)
+    end
+  end
+
   def catch_up_from_stream(%SubscriptionState{queue_size: 0} = data) do
     %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
 
@@ -1721,6 +1738,28 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     } = data
 
     Stream.read_stream_forward_known(conn, stream_uuid, last_sent + 1, max_size,
+      schema: schema,
+      serializer: serializer,
+      timeout: query_timeout,
+      correlation_id_type: correlation_id_type,
+      causation_id_type: causation_id_type
+    )
+  end
+
+  defp read_query_forward(%SubscriptionState{} = data) do
+    %SubscriptionState{
+      conn: conn,
+      schema: schema,
+      serializer: serializer,
+      query: types,
+      last_sent: last_sent,
+      max_size: max_size,
+      query_timeout: query_timeout,
+      correlation_id_type: correlation_id_type,
+      causation_id_type: causation_id_type
+    } = data
+
+    Stream.read_query_forward_known(conn, types, last_sent, max_size,
       schema: schema,
       serializer: serializer,
       timeout: query_timeout,
