@@ -833,28 +833,32 @@ defmodule Bench do
     1..streams
     |> Task.async_stream(
       fn stream ->
-        id = UUID.uuid4()
-        group = "group:" <> Integer.to_string(rem(stream, 100))
+        guarded(fn ->
+          id = UUID.uuid4()
+          group = "group:" <> Integer.to_string(rem(stream, 100))
 
-        events =
-          for _event <- 1..events_per_stream do
-            %EventData{
-              event_id: UUID.uuid4(),
-              event_type: "Elixir.Bench.Preloaded",
-              data: %Bench.Preloaded{body: body},
-              metadata: %{},
-              tags: ["item:" <> id, group]
-            }
-          end
+          events =
+            for _event <- 1..events_per_stream do
+              %EventData{
+                event_id: UUID.uuid4(),
+                event_type: "Elixir.Bench.Preloaded",
+                data: %Bench.Preloaded{body: body},
+                metadata: %{},
+                tags: ["item:" <> id, group]
+              }
+            end
 
-        Bench.Store.append_to_stream("bpre-" <> id, :no_stream, events)
+          Bench.Store.append_to_stream("bpre-" <> id, :no_stream, events)
+        end)
       end,
       max_concurrency: 16,
       timeout: :infinity
     )
-    |> Enum.each(fn
-      {:ok, :ok} -> :ok
-      other -> raise "preload append failed: #{inspect(other)}"
+    |> Enum.each(fn {:ok, answer} ->
+      case unguarded!(answer) do
+        :ok -> :ok
+        other -> raise "preload append failed: #{inspect(other)}"
+      end
     end)
   end
 
