@@ -52,7 +52,8 @@ defmodule Decree.Decision.Rule do
 
   Items are those of `Decree.Decision`, with two differences. `replay: true` answers
   `{:error, :invalid_query}`, because a rule has no scope to hold one to. And a rule's item may
-  name `key:`, any term, once: it says which item matched an event (see "What rides"). A second
+  always name `key:`, any term, once, where a decision's may only when it folds with
+  `c:Decree.Decision.evolve/3`: it says which item matched an event (see "What rides"). A second
   `key:` in one item answers `{:error, :invalid_query}`, with no statement. Both callbacks may run
   several times for one dispatch, so they must have no side effects. They run in the aggregate's
   process and hold up its mailbox, as a rebuild does.
