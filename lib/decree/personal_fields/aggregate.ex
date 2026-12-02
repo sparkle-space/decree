@@ -42,10 +42,11 @@ defmodule Decree.PersonalFields.Aggregate do
   untouched, except that a throw from a `Decree.Event.Tags` implementation on an event with a
   declaration leaves the same way on any aggregate: see `Decree.Event.Append.prepare/4`.
 
-  A `Decree.Decision` uses this module too, for what `evolve/2` and `followup_query/3` read:
-  `@personal_fold` means there what it means here, and a raise from a decision that uses it is
-  redacted the same way. `@personal_state` and `@personal_state_subject` don't apply, because a
-  decision has no snapshot. See "Personal fields" in `Decree.Decision`.
+  A `Decree.Decision` uses this module too, for what its fold, `evolve/2` or `evolve/3`, and
+  `followup_query/3` read: `@personal_fold` means there what it means here, and a raise from a
+  decision that uses it is redacted the same way, as is one from a decision on `evolve/3`
+  whether or not it uses it. `@personal_state` and `@personal_state_subject` don't apply,
+  because a decision has no snapshot. See "Personal fields" in `Decree.Decision`.
 
   A `Decree.Decision.Rule` uses it for what `followup_query/3` and `execute/2` read, the same
   way. Using it or not changes nothing about a rule route's raises, which are always redacted.

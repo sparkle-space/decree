@@ -4,25 +4,80 @@ defmodule Decree.PersonalFields.RedactedError do
 
   An exception can carry the value it failed on: `MatchError` holds its term, a database error
   its detail, `FunctionClauseError`'s stack frame the arguments. So it never reaches a log or
-  telemetry from such a path. This one holds only the module of the original, as `type`.
+  telemetry from such a path. This one holds the module of the original, as `type`, and for a
+  database error two fields that hold no value, so a caller can tell a failure worth retrying
+  from one that will fail again:
+
+    - `pg_code` — the SQLSTATE of a `Postgrex.Error`, such as `"57P01"` (`admin_shutdown`) or
+      `"23505"` (`unique_violation`), kept only when it is five characters, each `0`-`9` or
+      `A`-`Z`. Otherwise `nil`, as it is for any other exception. The code's name is not kept,
+      nor the error's message, detail, table, column, constraint, hint, query or connection id.
+    - `class` — the error's class as `Decree.Store.AppendError` gives it: `:unavailable`,
+      `:retryable` or `:rejected`. A `Postgrex.Error` with no SQLSTATE fields (Postgrex's
+      disconnect when the connection breaks mid-query) and a `DBConnection.ConnectionError` are
+      `:unavailable`, and a `Postgrex.Error` whose SQLSTATE fields hold no valid code is
+      `:rejected`. `nil` for any other exception.
+
+  Only the raised exception is read, never one it holds: a `MatchError` on a `Postgrex.Error`
+  keeps its type and nothing else.
 
   `scrub_stacktrace/1` and `reduce/1` do the same for a stacktrace and for an error reason.
+  `reduce/1` of this exception answers its module, never what it holds.
   """
 
-  defexception [:type]
+  alias Decree.Store.AppendError
 
-  @type t :: %__MODULE__{type: module}
+  defexception [:type, :pg_code, :class]
+
+  @type t :: %__MODULE__{
+          type: module,
+          pg_code: String.t() | nil,
+          class: AppendError.class() | nil
+        }
+
+  defguardp sqlstate_char(char) when char in ?0..?9 or char in ?A..?Z
 
   @impl true
+  def message(%__MODULE__{type: type, pg_code: pg_code}) when is_binary(pg_code) do
+    "#{inspect(type)} (#{pg_code}) raised with a decrypted personal field in hand, " <>
+      "details redacted"
+  end
+
   def message(%__MODULE__{type: type}) do
     "#{inspect(type)} raised with a decrypted personal field in hand, details redacted"
   end
 
   @doc """
-  Answers the stand-in for `exception`.
+  Answers the stand-in for `exception`. A `Decree.PersonalFields.RedactedError` is answered
+  unchanged, so an error redacted twice keeps what the first redaction kept.
   """
   @spec redact(Exception.t()) :: t
+  def redact(%__MODULE__{} = redacted), do: redacted
+
+  def redact(%Postgrex.Error{postgres: nil}),
+    do: %__MODULE__{type: Postgrex.Error, class: :unavailable}
+
+  def redact(%Postgrex.Error{postgres: %{pg_code: <<a, b, c, d, e>> = pg_code}})
+      when sqlstate_char(a) and sqlstate_char(b) and sqlstate_char(c) and sqlstate_char(d) and
+             sqlstate_char(e) do
+    %__MODULE__{type: Postgrex.Error, pg_code: pg_code, class: database_class(pg_code)}
+  end
+
+  # SQLSTATE fields with no valid code, as only a hand-built error has.
+  def redact(%Postgrex.Error{}), do: %__MODULE__{type: Postgrex.Error, class: :rejected}
+
+  def redact(%DBConnection.ConnectionError{}),
+    do: %__MODULE__{type: DBConnection.ConnectionError, class: :unavailable}
+
   def redact(%{__struct__: type}), do: %__MODULE__{type: type}
+
+  # Classified from the code alone, so `Decree.Store.AppendError` sees no other field.
+  defp database_class(pg_code) do
+    %AppendError{class: class} =
+      AppendError.from_error(%Postgrex.Error{postgres: %{pg_code: pg_code}})
+
+    class
+  end
 
   @doc """
   Answers `stacktrace` with each frame's argument list reduced to its arity, and each frame's
@@ -78,8 +133,8 @@ defmodule Decree.PersonalFields.RedactedError do
   What decree's own log lines may show of an exception raised with `stacktrace`:
   `** (Module)` and the stacktrace scrubbed by `scrub_stacktrace/1`, never the exception's
   message or fields. A `Decree.PersonalFields.RedactedError` keeps its own message, which
-  names only the module it stands in for; a term that is not an exception is shown by
-  `reduce/1`.
+  names the module it stands in for and, for a database error, its SQLSTATE (`pg_code`); a
+  term that is not an exception is shown by `reduce/1`.
   """
   @spec format_reduced(term, Exception.stacktrace()) :: String.t()
   def format_reduced(exception, stacktrace) when is_list(stacktrace) do
