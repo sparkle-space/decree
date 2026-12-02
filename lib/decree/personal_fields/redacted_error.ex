@@ -23,7 +23,9 @@ defmodule Decree.PersonalFields.RedactedError do
       for any other exception.
 
   `type` is kept only when it is an exception module, one that exports `exception/1` and
-  `__struct__/0`, and is `Decree.PersonalFields.RedactedError` otherwise. Only the raised
+  `__struct__/0`, already loaded or loaded by a name of at most 200 ASCII letters, digits, `_`
+  and `.` (the code loader logs a name it cannot open as a file), and is
+  `Decree.PersonalFields.RedactedError` otherwise. Only the raised
   exception is read, never one it holds: a `MatchError` on a `Postgrex.Error` keeps its type and
   nothing else.
 
@@ -102,13 +104,30 @@ defmodule Decree.PersonalFields.RedactedError do
   # An exception module, as `defexception` defines one. An atom alone is not: a struct built or
   # raised by hand can name any.
   defp usable_type(type) when is_atom(type) do
-    if Code.ensure_loaded?(type) and function_exported?(type, :exception, 1) and
+    if loaded?(type) and function_exported?(type, :exception, 1) and
          function_exported?(type, :__struct__, 0),
        do: type,
        else: __MODULE__
   end
 
   defp usable_type(_type), do: __MODULE__
+
+  # Loaded already, or loaded only by a safe module name: the code loader logs a file error
+  # naming a module it cannot open, so a forged name would reach the log before redaction.
+  defp loaded?(module) do
+    :erlang.module_loaded(module) or
+      (safe_module_name?(Atom.to_string(module)) and Code.ensure_loaded?(module))
+  end
+
+  defp safe_module_name?(name) when byte_size(name) in 1..200, do: module_name_chars?(name)
+  defp safe_module_name?(_name), do: false
+
+  defp module_name_chars?(<<char, rest::binary>>)
+       when char in ?A..?Z or char in ?a..?z or char in ?0..?9 or char in [?_, ?.],
+       do: module_name_chars?(rest)
+
+  defp module_name_chars?(<<>>), do: true
+  defp module_name_chars?(_name), do: false
 
   defp pg_code(%{postgres: %{pg_code: pg_code}}), do: pg_code
   defp pg_code(_error), do: nil
