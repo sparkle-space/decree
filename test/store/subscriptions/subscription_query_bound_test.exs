@@ -18,6 +18,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
     Wait
   }
 
+  alias Decree.Store.Storage.Appender
   alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm, SubscriptionState}
 
   @consumed "Elixir.Decree.Store.EventFactory.Event"
@@ -159,6 +160,51 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
 
       assert %SubscriptionFsm{data: %SubscriptionState{last_ack: 4}} = fsm
       assert %Storage.Subscription{last_seen: 4} = row(conn, name)
+    end
+  end
+
+  describe "the bound of a read that holds on one of its own rows" do
+    # Docs-QA F1 of the design: rows 10, 20 and 30 are of its types, 20 is corrupt, and the
+    # head is 1,000. The read delivers 10 and holds before 20. A bound at the head would be
+    # checkpointed with 10's ack and written by the hold, past 20 and 30, and the next owner
+    # would start above them. The bound is capped below the held event.
+    test "never passes the held event", %{conn: conn, schema: schema, subscription_name: name} do
+      test = self()
+      handler_id = {__MODULE__, make_ref()}
+
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:decree, :store, :subscription, :held_undecodable],
+          fn _event, _measurements, metadata, _config -> send(test, {:held, metadata}) end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      events =
+        1000
+        |> EventFactory.create_recorded_events(UUID.uuid4())
+        |> Enum.map(fn %RecordedEvent{event_number: number} = event ->
+          case number do
+            20 -> %RecordedEvent{event | data: "corrupt"}
+            number when number in [10, 30] -> event
+            _number -> %RecordedEvent{event | event_type: @unconsumed}
+          end
+        end)
+
+      :ok = Appender.append(conn, nil, events, schema: schema)
+
+      subscription = subscribe(name, query: [@consumed])
+
+      assert_receive {:events, [%RecordedEvent{event_number: 10}]}, 5_000
+      :ok = Subscription.ack(subscription, 10, self())
+
+      assert_receive {:held, %{subscription_name: ^name, event_number: 20}}, 5_000
+      assert_receive {:subscription_lock_lost, ^subscription}
+
+      assert %Storage.Subscription{last_seen: 19} = row(conn, name)
+      refute_received {:events, _events}
     end
   end
 
