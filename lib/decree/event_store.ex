@@ -34,9 +34,11 @@ defmodule Decree.EventStore do
   """
   alias Decree.Application
   alias Decree.Event.Upcast
-  alias Decree.EventStore.{EventData, RecordedEvent, SnapshotData}
+  alias Decree.EventStore.{EventData, RecordedEvent, SnapshotData, TypeProvider}
   alias Decree.Store.Config, as: StoreConfig
   alias Decree.Store.ReadResult
+
+  require Logger
 
   @type application :: Application.t()
   @type config :: Keyword.t()
@@ -318,6 +320,47 @@ defmodule Decree.EventStore do
       {:ok, subscription} =
         Decree.EventStore.subscribe_to(MyApp, "stream1", "Example", self(), :origin)
 
+  ## A query source
+
+  `{:query, items}` subscribes to every stream, as `:all` does, and reads only the events
+  whose stored type is one of the items' types (sparkle-space/sparklespace#9636):
+
+      {:ok, subscription} =
+        Decree.EventStore.subscribe_to(
+          MyApp,
+          {:query, [Decree.Query.types([MyApp.AccountOpened, MyApp.AccountClosed])]},
+          "Example",
+          self(),
+          :origin
+        )
+
+  The subscription is the store's `$all` subscription of that name, with the same lock and
+  `$all` positions, so a subscriber can move between `:all` and a query under one name with
+  no reset: each resumes after the last event the other acknowledged.
+  `delete_subscription/3` deletes it given either source.
+
+  An item is types-only: a `Decree.Query.types/1` item, or a keyword list or a map with
+  `:types`, a list of stored type strings, and no other key. Anything else, an item with tags,
+  a `key:` or `replay: true` included, and a source that is not a list, is refused with
+  `{:error, :invalid_query}`. An empty list is a query that names no type: the subscription
+  delivers nothing and still holds before an event of a type this node does not know.
+
+  Beside the items' types, the subscription reads the stored type of every
+  `Decree.Event.Upcaster` implementation's struct, read from the consolidated protocol when
+  it subscribes: an upcaster can turn an event into another struct, which a handler may
+  match. When the protocol is not consolidated its implementations cannot be listed, so the
+  subscription reads every event, as `:all` does, and logs a warning, once per subscription.
+  Mix consolidates protocols by default, in releases and in tests.
+
+  A query needs `Decree.Serialization.ModuleNameTypeProvider`, the default type provider,
+  which names each module by one stored type. Under any other provider a query source is
+  refused with `{:error, :unsupported_type_provider}`.
+
+  The store's hold contract stays: the subscription holds before an event of a type this node
+  does not know, whether or not its query names it. It does not read an event of a known type
+  outside its query, so a corrupt event of such a type does not hold it. See
+  `Decree.Store.subscribe_to_all_streams/3`.
+
   """
   def subscribe_to(
         application,
@@ -338,16 +381,93 @@ defmodule Decree.EventStore do
     span(:subscribe_to, meta, fn ->
       {event_store, name} = store(application)
 
+      # The answer of the upcaster protocol's implementations lookup, handed in by a test:
+      # decree's own test build does not consolidate protocols. Not a documented option.
+      {upcaster_impls, opts} = Keyword.pop(opts, :upcaster_impls)
+
       opts = subscription_options(name, start_from, opts)
 
       case stream_uuid do
         :all ->
           event_store.subscribe_to_all_streams(subscription_name, subscriber, opts)
 
+        {:query, items} ->
+          with {:ok, query} <- query_types(items, upcaster_impls, subscription_name) do
+            opts = if query == :all, do: opts, else: Keyword.put(opts, :query, query)
+
+            event_store.subscribe_to_all_streams(subscription_name, subscriber, opts)
+          end
+
         stream_uuid ->
           event_store.subscribe_to_stream(stream_uuid, subscription_name, subscriber, opts)
       end
     end)
+  end
+
+  # The stored types a query source reads, or `:all` when the upcaster protocol is not
+  # consolidated.
+  defp query_types(items, upcaster_impls, subscription_name) do
+    with {:ok, types} <- item_types(items),
+         :ok <- module_name_type_provider() do
+      case upcaster_impls || Decree.Event.Upcaster.__protocol__(:impls) do
+        {:consolidated, impls} ->
+          {:ok, Enum.uniq(types ++ upcaster_types(impls))}
+
+        :not_consolidated ->
+          Logger.warning(
+            "Decree.EventStore: the Decree.Event.Upcaster protocol is not consolidated, so " <>
+              "the query subscription " <>
+              inspect(subscription_name) <>
+              " cannot list the upcasters' source types and reads every event"
+          )
+
+          {:ok, :all}
+      end
+    end
+  end
+
+  defp item_types(items) when is_list(items) do
+    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+      case item_fields(item) do
+        %{types: types} = fields when map_size(fields) == 1 and is_list(types) ->
+          if Enum.all?(types, &is_binary/1),
+            do: {:cont, {:ok, acc ++ types}},
+            else: {:halt, {:error, :invalid_query}}
+
+        _other ->
+          {:halt, {:error, :invalid_query}}
+      end
+    end)
+  end
+
+  defp item_types(_items), do: {:error, :invalid_query}
+
+  defp item_fields(item) when is_map(item), do: item
+
+  defp item_fields(item) when is_list(item) do
+    if Keyword.keyword?(item) and
+         length(Keyword.keys(item)) == length(Enum.uniq(Keyword.keys(item))),
+       do: Map.new(item),
+       else: nil
+  end
+
+  defp item_fields(_item), do: nil
+
+  # One stored type per module, so a module's events are every event of its stored type.
+  defp module_name_type_provider do
+    if TypeProvider.type_provider() == Decree.Serialization.ModuleNameTypeProvider,
+      do: :ok,
+      else: {:error, :unsupported_type_provider}
+  end
+
+  # The stored type of each upcaster implemented for a struct. Protocol dispatch is by the
+  # stored struct, so a type-changing upcaster's source is one of these.
+  defp upcaster_types(impls) do
+    for module <- impls,
+        module != Any,
+        Code.ensure_loaded?(module),
+        function_exported?(module, :__struct__, 0),
+        do: TypeProvider.to_string(module.__struct__())
   end
 
   @doc """
@@ -478,6 +598,7 @@ defmodule Decree.EventStore do
   defp with_name(opts, name), do: Keyword.put(opts, :name, name)
 
   defp stream(:all), do: @all_stream
+  defp stream({:query, _items}), do: @all_stream
   defp stream(stream_uuid), do: stream_uuid
 
   defp subscription_options(name, start_from, opts) do
