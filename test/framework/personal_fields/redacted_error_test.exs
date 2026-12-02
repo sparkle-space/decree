@@ -179,7 +179,11 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
   describe "redact/1 of a redacted error" do
     for {name, error} <- [
           {"a database error", quote(do: postgrex_error("57P01"))},
+          {"a retryable database error", quote(do: postgrex_error("40P01"))},
+          {"a rejected database error", quote(do: postgrex_error("23505"))},
           {"a disconnect", quote(do: %Postgrex.Error{postgres: nil, message: "x"})},
+          {"a database error with no valid code", quote(do: %Postgrex.Error{postgres: %{}})},
+          {"a connection error", quote(do: %DBConnection.ConnectionError{message: "x"})},
           {"any other exception", quote(do: %MatchError{term: "alice@example.com"})}
         ] do
       test "answers it unchanged (#{name})" do
@@ -187,6 +191,66 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
 
         assert RedactedError.redact(redacted) == redacted
       end
+    end
+  end
+
+  # A `RedactedError` raised by hand reaches `redact/1` from a rescue like any other, so each of
+  # its fields is checked again on its own: a `type` that is not an atom becomes this module, as
+  # the old redaction made it, and a `pg_code` or `class` that is not one redaction gives is
+  # cleared.
+  describe "redact/1 of a hand-built redacted error" do
+    for {name, fields, expected} <- [
+          {"a value as its code and class",
+           [type: Postgrex.Error, pg_code: "alice@example.com", class: :"alice@example.com"],
+           %{type: Postgrex.Error, pg_code: nil, class: nil}},
+          {"an integer code", [type: Postgrex.Error, pg_code: 57, class: :unavailable],
+           %{type: Postgrex.Error, pg_code: nil, class: :unavailable}},
+          {"a lowercase code", [type: Postgrex.Error, pg_code: "57p01", class: :unavailable],
+           %{type: Postgrex.Error, pg_code: nil, class: :unavailable}},
+          {"a six-character code", [type: Postgrex.Error, pg_code: "57P011", class: :rejected],
+           %{type: Postgrex.Error, pg_code: nil, class: :rejected}},
+          {"a class outside the three", [type: Postgrex.Error, pg_code: "57P01", class: :maybe],
+           %{type: Postgrex.Error, pg_code: "57P01", class: nil}},
+          {"a string class", [type: Postgrex.Error, pg_code: "57P01", class: "unavailable"],
+           %{type: Postgrex.Error, pg_code: "57P01", class: nil}},
+          {"a type that is not an atom",
+           [type: "alice@example.com", pg_code: "57P01", class: :unavailable],
+           %{type: RedactedError, pg_code: "57P01", class: :unavailable}},
+          {"a map as its type", [type: %{email: "alice@example.com"}],
+           %{type: RedactedError, pg_code: nil, class: nil}}
+        ] do
+      test "keeps only what redaction would give (#{name})" do
+        error = struct!(RedactedError, unquote(Macro.escape(fields)))
+
+        assert_redacted(error, unquote(Macro.escape(expected)))
+      end
+    end
+
+    test "passes a valid one unchanged" do
+      error = %RedactedError{type: Postgrex.Error, pg_code: "57P01", class: :unavailable}
+
+      assert RedactedError.redact(error) == error
+    end
+  end
+
+  describe "message/1 of a hand-built redacted error" do
+    test "names no code that is not a SQLSTATE" do
+      error = %RedactedError{type: Postgrex.Error, pg_code: "alice@example.com"}
+
+      assert Exception.message(error) ==
+               "Postgrex.Error raised with a decrypted personal field in hand, details redacted"
+
+      refute RedactedError.format_reduced(error, stacktrace()) =~ "alice@example.com"
+    end
+
+    test "names no type that is not an atom" do
+      error = %RedactedError{type: "alice@example.com", pg_code: "57P01"}
+
+      assert Exception.message(error) ==
+               "Decree.PersonalFields.RedactedError (57P01) raised with a decrypted personal " <>
+                 "field in hand, details redacted"
+
+      refute RedactedError.format_reduced(error, stacktrace()) =~ "alice@example.com"
     end
   end
 
