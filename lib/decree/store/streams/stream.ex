@@ -124,14 +124,48 @@ defmodule Decree.Store.Streams.Stream do
   # the events of the stored `types` after `after_position`, at most `count`, read in one
   # statement. Answers `{:ok, events, pending}` as `read_stream_forward_known/5` does,
   # deserialized up to the first event it must hold before.
+  #
+  # The statement also answers the first position of each stored type outside `types`. The
+  # first of those whose type the serializer does not know is a hold point `p`, though the
+  # query does not name the type: a newer release appended it, and only an instance that knows
+  # it may decide it is not its own (sparkle-space/sparklespace#7804). When the rows reach
+  # `p` (fewer than `count` rows, or the last one above `p`), only the rows below it are kept
+  # and the read holds at `p`. When `count` cuts the rows first, nothing is held yet, and the
+  # next read finds `p` again. A hold the rows raise themselves comes first, as it is below
+  # `p`.
   def read_query_forward_known(conn, types, after_position, count, opts) do
     {serializer, opts} = Keyword.pop(opts, :serializer)
 
-    with {:ok, _head, recorded_events} <-
+    with {:ok, _head, recorded_events, outside} <-
            Storage.read_query_subscription(conn, types, after_position, count, opts) do
+      {recorded_events, catalog_hold} =
+        cut_at_unknown_type(recorded_events, outside, count, serializer)
+
       {events, pending} = RecordedEvent.deserialize_until_hold(recorded_events, serializer)
 
-      {:ok, events, pending}
+      {:ok, events, pending || catalog_hold}
+    end
+  end
+
+  defp cut_at_unknown_type(recorded_events, outside, count, serializer) do
+    unknown =
+      for {type, _position} = pair <- outside,
+          not RecordedEvent.known_type?(serializer, type),
+          do: pair
+
+    case Enum.min_by(unknown, fn {_type, position} -> position end, fn -> nil end) do
+      nil ->
+        {recorded_events, nil}
+
+      {type, position} ->
+        if length(recorded_events) == count and
+             List.last(recorded_events).event_number < position do
+          {recorded_events, nil}
+        else
+          below = Enum.take_while(recorded_events, &(&1.event_number < position))
+
+          {below, {position, type, :unknown_type}}
+        end
     end
   end
 

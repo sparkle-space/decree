@@ -11,8 +11,19 @@
   subscription is not a decision, and an unfiltered one delivers those events too.
 
   The fetch is one lateral per hit, fenced by `OFFSET 0`, as `read_query.sql.eex` fetches.
+
+  `catalog` is every stored type, by a loose index scan of `event_types`' primary key: a
+  recursive CTE that takes the smallest type above the last one, one index descent per
+  distinct stored type, whatever the store's size. `outside` is, for each stored type not in
+  `$1`, its first position above `$2` and at or below the head, with the same
+  `stream_events` check, so an orphan row is no position. They are answered beside the rows
+  so the subscription can hold before a type its instance does not know, though its query
+  does not name it. In the same statement, so the same snapshot, as the rows: a catalog read
+  in a separate statement would miss a type first appended between the two, and the read
+  would pass it (the design's section 3.3). An outside row has a position and a type and no
+  event.
 --%>
-WITH head AS MATERIALIZED (
+WITH RECURSIVE head AS MATERIALIZED (
   SELECT stream_version AS position
   FROM "<%= schema %>".streams
   WHERE stream_id = 0
@@ -59,19 +70,65 @@ matches AS (
     WHERE se.stream_id = 0 AND se.stream_version = hits.position
     OFFSET 0
   ) AS f
+),
+catalog (event_type) AS (
+  (
+    SELECT t.event_type
+    FROM "<%= schema %>".event_types t
+    ORDER BY t.event_type ASC
+    LIMIT 1
+  )
+  UNION ALL
+  SELECT (
+    SELECT t.event_type
+    FROM "<%= schema %>".event_types t
+    WHERE t.event_type > catalog.event_type
+    ORDER BY t.event_type ASC
+    LIMIT 1
+  )
+  FROM catalog
+  WHERE catalog.event_type IS NOT NULL
+),
+outside AS (
+  SELECT first.position, catalog.event_type
+  FROM catalog
+  CROSS JOIN head
+  CROSS JOIN LATERAL (
+    SELECT e1.position
+    FROM "<%= schema %>".event_types e1
+    WHERE e1.event_type = catalog.event_type
+      AND e1.position > $2::bigint
+      AND e1.position <= head.position
+      AND EXISTS (
+        SELECT 1
+        FROM "<%= schema %>".stream_events se
+        WHERE se.stream_id = 0 AND se.stream_version = e1.position
+        OFFSET 0
+      )
+    ORDER BY e1.position ASC
+    LIMIT 1
+  ) AS first
+  WHERE catalog.event_type IS NOT NULL
+    AND catalog.event_type <> ALL ($1::text[] COLLATE "C")
+),
+answers AS (
+  SELECT * FROM matches
+  UNION ALL
+  SELECT outside.position, NULL, NULL, NULL, outside.event_type, NULL, NULL, NULL, NULL, NULL
+  FROM outside
 )
 SELECT
   head.position,
-  matches.position,
-  matches.event_id,
-  matches.stream_uuid,
-  matches.original_stream_version,
-  matches.event_type,
-  matches.correlation_id,
-  matches.causation_id,
-  matches.data,
-  matches.metadata,
-  matches.created_at
+  answers.position,
+  answers.event_id,
+  answers.stream_uuid,
+  answers.original_stream_version,
+  answers.event_type,
+  answers.correlation_id,
+  answers.causation_id,
+  answers.data,
+  answers.metadata,
+  answers.created_at
 FROM head
-LEFT JOIN matches ON true
-ORDER BY matches.position ASC;
+LEFT JOIN answers ON true
+ORDER BY answers.position ASC;
