@@ -197,7 +197,10 @@ defmodule Decree.Event.HandledTypesTest do
     end
 
     test "a `handle_batch/1` handler is open to every event" do
-      assert handled_types("def handle_batch(_events), do: :ok", ", batch_size: 2") ==
+      assert handled_types(
+               "def handle_batch(_events), do: :ok",
+               ", batch_size: 2, personal_fields: :opaque"
+             ) ==
                {:open, [:all]}
     end
   end

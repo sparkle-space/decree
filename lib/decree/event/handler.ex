@@ -1028,6 +1028,7 @@ defmodule Decree.Event.Handler do
       # Read before the default handlers below are defined.
       personal_fields = personal_fields!(env, has_batch)
       handle_heads = handle_heads(env.module)
+      handled_types = handled_types(reduced_heads(env.module, has_batch))
 
       # Generate default handlers
       quote generated: true do
@@ -1036,6 +1037,9 @@ defmodule Decree.Event.Handler do
 
         @doc false
         def __handle_heads__, do: unquote(Macro.escape(handle_heads))
+
+        @doc false
+        def __handled_types__, do: unquote(Macro.escape(handled_types))
 
         @doc false
         def handle(_event, _metadata), do: :ok
@@ -1169,12 +1173,178 @@ defmodule Decree.Event.Handler do
     end)
   end
 
-  defp struct_modules({:=, _meta, [left, right]}) do
-    struct_modules(left) ++ struct_modules(right)
+  defp struct_modules(pattern) do
+    for {:%, _meta, [module, _map]} <- binding_parts(pattern), is_atom(module), do: module
   end
 
-  defp struct_modules({:%, _meta, [module, _map]}) when is_atom(module), do: [module]
-  defp struct_modules(_pattern), do: []
+  # The parts of a pattern bound together by `=`, left to right.
+  defp binding_parts({:=, _meta, [left, right]}), do: binding_parts(left) ++ binding_parts(right)
+  defp binding_parts(pattern), do: [pattern]
+
+  # The event types the heads can match: `{:closed, modules}` when every head reduces to a set
+  # of struct modules or is a no-op catch-all, `{:open, kinds}` with the kinds of the heads
+  # that do not, each once (sparkle-space/sparklespace#9636). Each head is reduced on its own,
+  # and only by the rules in `reduce_head/2`: a head they do not cover is open, never narrowed
+  # by guessing.
+  defp handled_types(reduced) do
+    case for({_line, {:open, kind}} <- reduced, uniq: true, do: kind) do
+      [] ->
+        modules = for {_line, {:closed, modules}} <- reduced, module <- modules, do: module
+
+        {:closed, modules |> Enum.uniq() |> Enum.sort()}
+
+      kinds ->
+        {:open, Enum.sort(kinds)}
+    end
+  end
+
+  # Each head as `{line, {:closed, modules} | {:open, kind} | :no_op}`. A `handle_batch/1`
+  # handler takes every event in the batch it is handed: one head, open to every event, at the
+  # line of its first clause.
+  defp reduced_heads(module, true = _has_batch) do
+    [{meta, _args, _guards, _body} | _rest] = definition_clauses(module, {:handle_batch, 1})
+
+    [{meta[:line], {:open, :all}}]
+  end
+
+  defp reduced_heads(module, false = _has_batch) do
+    for {meta, [event, _metadata], guards, body} <- definition_clauses(module, {:handle, 2}) do
+      reduced =
+        case reduce_head(event, guards) do
+          # A bare catch-all handles nothing only when its body does nothing.
+          :bare -> if body == :ok, do: :no_op, else: {:open, :all}
+          reduced -> reduced
+        end
+
+      {meta[:line], reduced}
+    end
+  end
+
+  # One head's event pattern and guards:
+  #
+  #   * a literal `%Mod{...}` or `%{__struct__: Mod, ...}` is `{Mod}`, whatever fields it pins
+  #     and whatever guards it carries: a pin or a guard narrows instances, never types;
+  #   * a struct-name variable (`%var{...}`, `%{__struct__: var}`) is closed only when the
+  #     guards narrow THAT variable (`narrow/2`);
+  #   * a bare variable with no guard is `:bare`, its body deciding;
+  #   * every other head is open: `{:fields, keys}` when its struct-variable, `%_{...}` or map
+  #     pattern names field keys, else `:all`.
+  defp reduce_head(pattern, guards) do
+    parts = pattern |> binding_parts() |> Enum.map(&part/1)
+    literals = for {:literal, module} <- parts, uniq: true, do: module
+    struct_vars = for {:struct_var, var, _keys} <- parts, do: var
+    keys = for {tag, _var, keys} <- parts, tag in [:struct_var, :open], key <- keys, do: key
+
+    cond do
+      literals != [] ->
+        {:closed, closed_intersection(Enum.map(literals, &[&1]))}
+
+      narrowed(struct_vars, guards) != [] ->
+        {:closed, closed_intersection(narrowed(struct_vars, guards))}
+
+      Enum.all?(parts, &(&1 == :var)) and guards == [] ->
+        :bare
+
+      keys == [] ->
+        {:open, :all}
+
+      true ->
+        {:open, {:fields, keys |> Enum.uniq() |> Enum.sort()}}
+    end
+  end
+
+  defp part({name, _meta, context}) when is_atom(name) and is_atom(context), do: :var
+
+  defp part({:%, _meta, [module, {:%{}, _map_meta, _pairs}]}) when is_atom(module),
+    do: {:literal, module}
+
+  defp part({:%, _meta, [{name, _var_meta, context} = var, {:%{}, _map_meta, pairs}]})
+       when is_atom(name) and is_atom(context),
+       do: {:struct_var, var, field_keys(pairs)}
+
+  defp part({:%{}, _meta, pairs}) when is_list(pairs) do
+    case List.keyfind(pairs, :__struct__, 0) do
+      {:__struct__, module} when is_atom(module) ->
+        {:literal, module}
+
+      {:__struct__, {name, _var_meta, context} = var} when is_atom(name) and is_atom(context) ->
+        {:struct_var, var, field_keys(pairs)}
+
+      _other ->
+        {:open, nil, field_keys(pairs)}
+    end
+  end
+
+  defp part({:%, _meta, [_other, {:%{}, _map_meta, pairs}]}), do: {:open, nil, field_keys(pairs)}
+  defp part(_other), do: {:open, nil, []}
+
+  defp field_keys(pairs) when is_list(pairs) do
+    for {key, _value} <- pairs, is_atom(key), key != :__struct__, do: key
+  end
+
+  defp field_keys(_pairs), do: []
+
+  # The closed sets the guards give the struct-name variables they narrow.
+  defp narrowed(struct_vars, guards) do
+    for var <- struct_vars, {:ok, set} <- [narrow_guards(guards, var)], do: set
+  end
+
+  defp closed_intersection(sets) do
+    sets
+    |> Enum.map(&MapSet.new/1)
+    |> Enum.reduce(&MapSet.intersection/2)
+    |> Enum.sort()
+  end
+
+  # Several `when` guards are alternatives, so their sets are unioned, and one guard that does
+  # not narrow the variable leaves it open.
+  defp narrow_guards([], _var), do: :unknown
+
+  defp narrow_guards(guards, var) do
+    guards
+    |> Enum.map(&narrow(&1, var))
+    |> Enum.reduce_while({:ok, []}, fn
+      {:ok, set}, {:ok, acc} -> {:cont, {:ok, Enum.uniq(acc ++ set)}}
+      :unknown, _acc -> {:halt, :unknown}
+    end)
+  end
+
+  # Per guard expression: `orelse` is the union of both sides (an unknown side makes it
+  # unknown), `andalso` the intersection of the known sides, and `=:=` or `==` between the
+  # variable and an atom, either order, is that atom. `var in [A, B]` compiles to the `orelse`
+  # chain. Everything else (`not in`, a guard on another variable, `is_struct/1`) is unknown.
+  defp narrow({{:., _, [:erlang, :orelse]}, _, [left, right]}, var) do
+    case {narrow(left, var), narrow(right, var)} do
+      {{:ok, a}, {:ok, b}} -> {:ok, Enum.uniq(a ++ b)}
+      _unknown -> :unknown
+    end
+  end
+
+  defp narrow({{:., _, [:erlang, :andalso]}, _, [left, right]}, var) do
+    case {narrow(left, var), narrow(right, var)} do
+      {{:ok, a}, {:ok, b}} -> {:ok, Enum.filter(a, &(&1 in b))}
+      {{:ok, a}, :unknown} -> {:ok, a}
+      {:unknown, {:ok, b}} -> {:ok, b}
+      {:unknown, :unknown} -> :unknown
+    end
+  end
+
+  defp narrow({{:., _, [:erlang, op]}, _, [left, right]}, var) when op in [:"=:=", :==] do
+    cond do
+      same_var?(left, var) and is_atom(right) -> {:ok, [right]}
+      same_var?(right, var) and is_atom(left) -> {:ok, [left]}
+      true -> :unknown
+    end
+  end
+
+  defp narrow(_guard, _var), do: :unknown
+
+  # The same variable: name, context and the compiler's `:version`.
+  defp same_var?({name, meta, context}, {name, var_meta, context})
+       when is_atom(name) and is_atom(context) and is_list(meta),
+       do: Keyword.get(meta, :version) == Keyword.get(var_meta, :version)
+
+  defp same_var?(_left, _var), do: false
 
   # A bare `_` is always ignored. An `_`-prefixed variable is ignored only while the clause body
   # does not read it: Elixir lets a body read one (with a warning), and that head sees stored
