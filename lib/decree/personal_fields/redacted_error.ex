@@ -10,16 +10,22 @@ defmodule Decree.PersonalFields.RedactedError do
 
     - `pg_code` — the SQLSTATE of a `Postgrex.Error`, such as `"57P01"` (`admin_shutdown`) or
       `"23505"` (`unique_violation`), kept only when it is five characters, each `0`-`9` or
-      `A`-`Z`. Otherwise `nil`, as it is for any other exception. The code's name is not kept,
-      nor the error's message, detail, table, column, constraint, hint, query or connection id.
+      `A`-`Z`, and a code Postgrex knows, so an error built by hand cannot pass a value of that
+      shape through. Otherwise `nil`, as it is for any other exception. The code's name is not
+      kept, nor the error's message, detail, table, column, constraint, hint, query or
+      connection id.
     - `class` — the error's class as `Decree.Store.AppendError` gives it: `:unavailable`,
-      `:retryable` or `:rejected`. A `Postgrex.Error` with no SQLSTATE fields (Postgrex's
-      disconnect when the connection breaks mid-query) and a `DBConnection.ConnectionError` are
-      `:unavailable`, and a `Postgrex.Error` whose SQLSTATE fields hold no valid code is
-      `:rejected`. `nil` for any other exception.
+      `:retryable` or `:rejected`. It is read from a code of the right shape whether Postgrex
+      knows it or not, so a code a newer server adds still classes by its two-character prefix.
+      A `Postgrex.Error` with no SQLSTATE fields (Postgrex's disconnect when the connection
+      breaks mid-query) and a `DBConnection.ConnectionError` are `:unavailable`, and a
+      `Postgrex.Error` whose SQLSTATE fields hold no code of that shape is `:rejected`. `nil`
+      for any other exception.
 
-  Only the raised exception is read, never one it holds: a `MatchError` on a `Postgrex.Error`
-  keeps its type and nothing else.
+  `type` is kept only when it is an exception module, one that exports `exception/1` and
+  `__struct__/0`, and is `Decree.PersonalFields.RedactedError` otherwise. Only the raised
+  exception is read, never one it holds: a `MatchError` on a `Postgrex.Error` keeps its type and
+  nothing else.
 
   `scrub_stacktrace/1` and `reduce/1` do the same for a stacktrace and for an error reason.
   `reduce/1` of this exception answers its module, never what it holds.
@@ -44,7 +50,7 @@ defmodule Decree.PersonalFields.RedactedError do
   @impl true
   def message(%__MODULE__{type: type, pg_code: pg_code}) do
     shown_code =
-      case sqlstate(pg_code) do
+      case defined_code(pg_code) do
         nil -> ""
         code -> " (" <> code <> ")"
       end
@@ -56,15 +62,16 @@ defmodule Decree.PersonalFields.RedactedError do
   @doc """
   Answers the stand-in for `exception`. A `Decree.PersonalFields.RedactedError` is answered with
   each field checked again, so one decree built is answered unchanged and an error redacted
-  twice keeps what the first redaction kept: a `type` that is not an atom becomes
-  `Decree.PersonalFields.RedactedError`, and a `pg_code` or `class` redaction would not give is
-  cleared.
+  twice keeps what the first redaction kept: a `type` that is not an exception module becomes
+  `Decree.PersonalFields.RedactedError`, and a `pg_code` that is not a code Postgrex knows, or a
+  `class` redaction would not give, is cleared. Any other exception keeps its module as `type`
+  only when that is an exception module.
   """
   @spec redact(Exception.t()) :: t
   def redact(%__MODULE__{type: type, pg_code: pg_code, class: class}) do
     %__MODULE__{
       type: usable_type(type),
-      pg_code: sqlstate(pg_code),
+      pg_code: defined_code(pg_code),
       class: if(class in @classes, do: class)
     }
   end
@@ -79,16 +86,28 @@ defmodule Decree.PersonalFields.RedactedError do
         %__MODULE__{type: Postgrex.Error, class: :rejected}
 
       pg_code ->
-        %__MODULE__{type: Postgrex.Error, pg_code: pg_code, class: database_class(pg_code)}
+        %__MODULE__{
+          type: Postgrex.Error,
+          pg_code: defined_code(pg_code),
+          class: database_class(pg_code)
+        }
     end
   end
 
   def redact(%DBConnection.ConnectionError{}),
     do: %__MODULE__{type: DBConnection.ConnectionError, class: :unavailable}
 
-  def redact(%{__struct__: type}), do: %__MODULE__{type: type}
+  def redact(%{__struct__: type}), do: %__MODULE__{type: usable_type(type)}
 
-  defp usable_type(type) when is_atom(type), do: type
+  # An exception module, as `defexception` defines one. An atom alone is not: a struct built or
+  # raised by hand can name any.
+  defp usable_type(type) when is_atom(type) do
+    if Code.ensure_loaded?(type) and function_exported?(type, :exception, 1) and
+         function_exported?(type, :__struct__, 0),
+       do: type,
+       else: __MODULE__
+  end
+
   defp usable_type(_type), do: __MODULE__
 
   defp pg_code(%{postgres: %{pg_code: pg_code}}), do: pg_code
@@ -101,6 +120,17 @@ defmodule Decree.PersonalFields.RedactedError do
        do: pg_code
 
   defp sqlstate(_pg_code), do: nil
+
+  # A SQLSTATE Postgrex knows. One of the right shape is not enough: a hand-built error can hold
+  # any five capitals or digits.
+  defp defined_code(pg_code) do
+    with code when is_binary(code) <- sqlstate(pg_code),
+         name when is_atom(name) and not is_nil(name) <- Postgrex.ErrorCode.code_to_name(code) do
+      code
+    else
+      _unknown -> nil
+    end
+  end
 
   # Classified from the code alone, so `Decree.Store.AppendError` sees no other field.
   defp database_class(pg_code) do
