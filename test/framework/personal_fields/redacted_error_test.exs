@@ -335,6 +335,88 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
     end
   end
 
+  # A `:logger` handler that tells the test process of a log event whose report names
+  # `sentinel`. It runs in the process that logs, the code server's for a loader error, so it
+  # uses BIFs only and never needs a module loaded.
+  defmodule LoaderLog do
+    @moduledoc false
+
+    def log(%{msg: {:report, %{report: report}}}, %{config: %{pid: pid, sentinel: sentinel}})
+        when is_list(report) do
+      case :unicode.characters_to_binary(report) do
+        text when is_binary(text) ->
+          if :binary.match(text, sentinel) != :nomatch, do: send(pid, {:logged, sentinel})
+
+        _other ->
+          :ok
+      end
+    end
+
+    def log(_event, _config), do: :ok
+  end
+
+  # Asked to load a module, the code server logs a file error naming it when the name makes no
+  # file name: one too long, or holding a NUL. A forged type must not get that far. The code
+  # server logs after it answers, so the test waits for the line rather than reading a log.
+  describe "redact/1 of a type the code loader would name in a log" do
+    defp padded_atom(prefix),
+      do: String.to_atom(prefix <> String.duplicate("a", 255 - byte_size(prefix)))
+
+    defp watch_loader_log(sentinel) do
+      id = String.to_atom("loader_log_" <> sentinel)
+      config = %{config: %{pid: self(), sentinel: sentinel}, level: :all}
+
+      :ok = :logger.add_handler(id, LoaderLog, config)
+      on_exit(fn -> :logger.remove_handler(id) end)
+    end
+
+    test "a name too long for a file, on a hand-built redacted error" do
+      watch_loader_log("loadersecretlong")
+      type = padded_atom("loadersecretlong")
+
+      assert RedactedError.redact(%RedactedError{type: type}).type == RedactedError
+
+      refute_receive {:logged, _sentinel}, 500
+    end
+
+    test "a name holding a NUL, on a raised map" do
+      watch_loader_log("loadersecretnul")
+      forged = %{__struct__: :"loadersecretnul\0secret", __exception__: true}
+
+      redacted =
+        try do
+          :erlang.error(forged)
+        rescue
+          error -> RedactedError.redact(error)
+        end
+
+      assert redacted.type == RedactedError
+
+      refute_receive {:logged, _sentinel}, 500
+    end
+
+    test "a name too long for a file, in message/1" do
+      watch_loader_log("loadersecretmessage")
+      type = padded_atom("loadersecretmessage")
+
+      refute Exception.message(%RedactedError{type: type}) =~ "loadersecretmessage"
+
+      refute_receive {:logged, _sentinel}, 500
+    end
+
+    test "a real exception whose module is not loaded keeps its type" do
+      module = Decree.PersonalFields.Fixtures.UnloadedError
+      error = %Decree.PersonalFields.Fixtures.UnloadedError{message: "alice@example.com"}
+
+      :code.purge(module)
+      :code.delete(module)
+      :code.purge(module)
+      refute :erlang.module_loaded(module)
+
+      assert_redacted(error, %{type: module, pg_code: nil, class: nil})
+    end
+  end
+
   describe "message/1 of a hand-built redacted error" do
     test "names no code that is not a SQLSTATE" do
       error = %RedactedError{type: Postgrex.Error, pg_code: "alice@example.com"}

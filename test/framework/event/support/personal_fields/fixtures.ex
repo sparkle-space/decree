@@ -870,6 +870,14 @@ defmodule Decree.PersonalFields.Fixtures.UniqueViolation do
   def message(%__MODULE__{detail: detail}), do: detail
 end
 
+defmodule Decree.PersonalFields.Fixtures.UnloadedError do
+  @moduledoc false
+
+  # A real exception module a test unloads, so its struct is redacted before the module is
+  # loaded again. Nothing else uses it.
+  defexception [:message]
+end
+
 defmodule Decree.PersonalFields.Fixtures.LeakyFailures do
   @moduledoc false
 
