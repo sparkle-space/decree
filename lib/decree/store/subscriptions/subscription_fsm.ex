@@ -27,7 +27,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
         start_from: opts[:start_from] || 0,
         mapper: opts[:mapper],
         selector: opts[:selector],
-        query: opts[:query],
+        # Unique, so the catch-up read probes each type once and reads an event once.
+        query: opts[:query] && Enum.uniq(opts[:query]),
         partition_by: opts[:partition_by],
         buffer_size: opts[:buffer_size] || 1,
         checkpoint_after: opts[:checkpoint_after] || 0,
