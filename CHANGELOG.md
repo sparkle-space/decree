@@ -1,8 +1,10 @@
 # Changelog
 
-decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.5.0` to take patches only.
+decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.6.0` to take patches only.
 
 ## Unreleased
+
+## 0.6.0 (2026-12-02)
 
 New public API in `Decree.Decision`, and two new fields on `Decree.PersonalFields.RedactedError`, so the next release is a minor. Nothing is removed: a decision on `evolve/2` compiles and answers as before, and no store schema changes.
 
