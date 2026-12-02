@@ -110,6 +110,22 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
       assert length(String.split(log, "not consolidated")) == 2
     end
 
+    test "takes no answer for the upcaster lookup from its caller", %{name: name} do
+      # The lookup is the only source of the upcasters' types: an option naming an answer is
+      # not one, so here, unconsolidated, the subscription still reads every event.
+      append([%A{n: 1}, %B{n: 2}])
+
+      log =
+        capture_log(fn ->
+          subscription =
+            subscribe(name, {:query, [Query.types([A])]}, upcaster_impls: {:consolidated, [Any]})
+
+          assert [%A{n: 1}, %B{n: 2}] = receive_data(subscription, 2)
+        end)
+
+      assert log =~ "not consolidated"
+    end
+
     test "refuses an item with tags, a key or replay, or not a types-only item", %{name: name} do
       type = Atom.to_string(A)
 

@@ -109,6 +109,21 @@ defmodule Decree.Event.EventHandlerHandledTypesTest do
       assert log =~ "not consolidated"
     end
 
+    test "takes no answer for the upcaster lookup through its subscription options" do
+      log =
+        capture_log(fn ->
+          start_supervised!(
+            {Consumer,
+             start_from: :origin, subscription_opts: [upcaster_impls: {:consolidated, [Any]}]}
+          )
+
+          assert_receive {:handled, 1}
+          refute_receive {:handled, 3}, 1_000
+        end)
+
+      assert log =~ "not consolidated"
+    end
+
     test "cannot be started with an open head" do
       error =
         assert_raise ArgumentError, fn ->
