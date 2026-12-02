@@ -40,7 +40,7 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
 
   # The redacted error is exactly `expected`, so no other field can carry a value, and no
   # sentinel reaches its inspected form, its message or its log banner.
-  defp assert_redacted(error, expected) do
+  defp assert_redacted(error, expected, forged \\ []) do
     redacted = RedactedError.redact(error)
 
     assert Map.from_struct(redacted) == Map.put(expected, :__exception__, true)
@@ -51,7 +51,7 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
       RedactedError.format_reduced(redacted, stacktrace())
     ]
 
-    for text <- shown, sentinel <- Map.values(@sentinels) do
+    for text <- shown, sentinel <- Map.values(@sentinels) ++ forged do
       refute text =~ sentinel
     end
 
@@ -230,6 +230,108 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
       error = %RedactedError{type: Postgrex.Error, pg_code: "57P01", class: :unavailable}
 
       assert RedactedError.redact(error) == error
+    end
+  end
+
+  # A code of the right shape is not one Postgres defines: an error built by hand can hold any
+  # five capitals or digits. Its class still comes from the shape, so a code a newer server
+  # defines and Postgrex does not list classes by its two-character prefix.
+  describe "redact/1 of a forged SQLSTATE" do
+    test "keeps no code Postgres does not define" do
+      error = %Postgrex.Error{postgres: %{pg_code: "EMAIL"}, message: "x"}
+
+      assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :rejected}, ["EMAIL"])
+    end
+
+    test "classes an unknown code by its prefix, and keeps no code" do
+      error = %Postgrex.Error{postgres: %{pg_code: "57ZZ9"}, message: "x"}
+
+      assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :unavailable}, [
+        "57ZZ9"
+      ])
+    end
+
+    test "keeps no such code of a hand-built redacted error" do
+      error = %RedactedError{type: Postgrex.Error, pg_code: "EMAIL", class: :rejected}
+
+      assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :rejected}, ["EMAIL"])
+
+      refute Exception.message(error) =~ "EMAIL"
+      refute RedactedError.format_reduced(error, stacktrace()) =~ "EMAIL"
+    end
+  end
+
+  defmodule LocalError do
+    defexception [:detail]
+
+    @impl true
+    def message(%__MODULE__{detail: detail}), do: detail
+  end
+
+  # An atom is not an exception module: an error built or raised by hand can name any.
+  describe "redact/1 of a forged exception type" do
+    @forged_type :"alice@example.com"
+
+    test "keeps no type that is not an exception module, of a hand-built redacted error" do
+      assert_redacted(%RedactedError{type: @forged_type}, %{
+        type: RedactedError,
+        pg_code: nil,
+        class: nil
+      })
+
+      refute Exception.message(%RedactedError{type: @forged_type}) =~ "alice@example.com"
+
+      refute RedactedError.format_reduced(%RedactedError{type: @forged_type}, stacktrace()) =~
+               "alice@example.com"
+    end
+
+    test "keeps no type that is not an exception module, of a raised map" do
+      forged = %{__struct__: @forged_type, __exception__: true}
+
+      raised =
+        try do
+          :erlang.error(forged)
+        rescue
+          error -> error
+        end
+
+      assert raised == forged
+
+      assert_redacted(raised, %{type: RedactedError, pg_code: nil, class: nil})
+    end
+
+    for {name, error, type} <- [
+          {"MatchError", quote(do: %MatchError{term: "alice@example.com"}), MatchError},
+          {"ArgumentError", quote(do: %ArgumentError{message: "alice@example.com"}),
+           ArgumentError},
+          {"FunctionClauseError", quote(do: %FunctionClauseError{}), FunctionClauseError},
+          {"RuntimeError", quote(do: %RuntimeError{message: "alice@example.com"}), RuntimeError},
+          {"a test-defined exception", quote(do: %LocalError{detail: "alice@example.com"}),
+           LocalError},
+          {"the redacted error itself", quote(do: %RedactedError{type: RedactedError}),
+           RedactedError}
+        ] do
+      test "keeps a real exception's type (#{name})" do
+        assert_redacted(unquote(error), %{type: unquote(type), pg_code: nil, class: nil})
+      end
+    end
+
+    for {code, class} <- [{"57P01", :unavailable}, {"23505", :rejected}] do
+      test "keeps Postgrex.Error's type and a defined code (#{code})" do
+        assert_redacted(postgrex_error(unquote(code)), %{
+          type: Postgrex.Error,
+          pg_code: unquote(code),
+          class: unquote(class)
+        })
+      end
+    end
+
+    test "keeps DBConnection.ConnectionError's type" do
+      assert_redacted(%DBConnection.ConnectionError{message: "x"}, %{
+        type: DBConnection.ConnectionError,
+        pg_code: nil,
+        class: :unavailable
+      })
     end
   end
 
