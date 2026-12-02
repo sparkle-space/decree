@@ -125,7 +125,8 @@ defmodule Decree.Decision do
   builds with a warning and folds with `evolve/2`. One that defines neither builds with a
   warning, and its first fold raises `UndefinedFunctionError`. A private function of either
   arity is a helper, and counts for neither. A decision that folds with `c:evolve/2` keeps
-  refusing a keyed item.
+  refusing a keyed item. Both the fold and the warnings go by the module as it is built, so a
+  fold another `use`'s `@before_compile` defines counts as one written in the module.
 
   ## What a dispatch does
 
@@ -434,10 +435,11 @@ defmodule Decree.Decision do
   exception.
 
   An `{:error, reason}` from `c:followup_query/3`, `c:admit/2` or `c:decide/2` goes the same
-  places, so on such a decision `Decree.PersonalFields.RedactedError.reduce/1` reduces its
-  reason first: a reason a handler matches on is an atom, or a tuple whose head is one, and
-  the rest of a tuple is `:redacted`. `c:query/2` sees nothing decrypted, so its reason
-  stands, as does every reason on a decision that doesn't use it. `Decree.Decision.Assertions`
+  places, so on such a decision, and on a decision on `c:evolve/3` whether or not it uses it,
+  `Decree.PersonalFields.RedactedError.reduce/1` reduces its reason first: a reason a handler
+  matches on is an atom, or a tuple whose head is one, and the rest of a tuple is `:redacted`.
+  `c:query/2` sees nothing decrypted and no key, so its reason stands, as does every reason on
+  any other decision that doesn't use it. `Decree.Decision.Assertions`
   runs no dispatch and answers the callback's reason whole, where a handler gets the reduced
   one.
 
@@ -664,6 +666,7 @@ defmodule Decree.Decision do
       @behaviour Decree.Decision
       @before_compile Decree.Decision
       @after_compile Decree.Decision
+      @after_compile {Decree.Decision, :__check_fold__}
 
       @decree_decision_bounds Decree.Decision.__bounds__!(__MODULE__, opts)
       @decree_decision_create Decree.Decision.__create__!(__MODULE__, opts)
@@ -680,7 +683,7 @@ defmodule Decree.Decision do
   end
 
   @doc false
-  defmacro __before_compile__(%Macro.Env{module: module} = env) do
+  defmacro __before_compile__(%Macro.Env{module: module}) do
     behaviours = Module.get_attribute(module, :behaviour, [])
 
     if Module.defines?(module, {:handle, 2}) or Decree.Event.Handler in behaviours do
@@ -696,7 +699,6 @@ defmodule Decree.Decision do
     end
 
     followup_query? = Module.defines?(module, {:followup_query, 3}, :def)
-    evolve_keys? = evolve_keys(env)
 
     quote do
       unquote(__index_families__(module))
@@ -707,25 +709,30 @@ defmodule Decree.Decision do
           create: @decree_decision_create,
           activation: @decree_decision_activation,
           followup_query?: unquote(followup_query?),
-          evolve_keys?: unquote(evolve_keys?),
+          evolve_keys?: Decree.Decision.__evolve_keys__(__MODULE__),
           index_families: index_families()
         })
       end
     end
   end
 
-  # One public fold. A private function of either arity is a helper and counts for nothing.
-  # Both, or `def evolve(state, event, keys \\ [])`, which defines both, warn and fold with
-  # `evolve/2`, so the items still refuse `key:`. Neither warns, and the first fold raises.
-  defp evolve_keys(%Macro.Env{module: module} = env) do
+  # Which fold a decision runs, read off the loaded module when `__decision__/0` is called, so
+  # a fold a later `@before_compile` defines counts as one written in the body. A private
+  # function of either arity is a helper and is not exported. Both fold with `evolve/2`, so the
+  # items still refuse `key:`.
+  @doc false
+  def __evolve_keys__(module) do
+    function_exported?(module, :evolve, 3) and not function_exported?(module, :evolve, 2)
+  end
+
+  # The warnings on the final module, every `@before_compile` run, which an `@after_compile`
+  # sees with the module still open. `Module.defines?/3` and not an export test: under the
+  # compiler the module is not loaded here. Both, or `def evolve(state, event, keys \\ [])`,
+  # which defines both, fold with `evolve/2`. Neither raises on the first fold.
+  @doc false
+  def __check_fold__(%Macro.Env{module: module} = env, _bytecode) do
     case {Module.defines?(module, {:evolve, 2}, :def),
           Module.defines?(module, {:evolve, 3}, :def)} do
-      {true, false} ->
-        false
-
-      {false, true} ->
-        true
-
       {true, true} ->
         IO.warn(
           "#{inspect(module)} uses Decree.Decision and defines both `evolve/2` and " <>
@@ -733,8 +740,6 @@ defmodule Decree.Decision do
             "with `evolve/2`, so its items may not name `key:`",
           Macro.Env.stacktrace(env)
         )
-
-        false
 
       {false, false} ->
         IO.warn(
@@ -744,7 +749,8 @@ defmodule Decree.Decision do
           Macro.Env.stacktrace(env)
         )
 
-        false
+      _one ->
+        :ok
     end
   end
 

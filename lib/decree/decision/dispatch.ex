@@ -713,8 +713,12 @@ defmodule Decree.Decision.Dispatch do
   # caller and goes to `after_failure` and telemetry, so an adopted decision's is reduced, as an
   # exit's is. In the steps, not in `shape/1`: `Decree.Decision.Assertions` shares that, with no
   # logs or telemetry to keep a value from. A rule's is reduced whatever it lists, as its raises
-  # are, because it can read another subject's plaintext.
-  defp callback_answer(%__MODULE__{fold: nil, command_tag: tag, aggregate: nil}, answer)
+  # are, because it can read another subject's plaintext. So is a decision's on `evolve/3`, as
+  # its raises are, because its state can hold its items' keys, and a key may name an id.
+  defp callback_answer(
+         %__MODULE__{fold: nil, command_tag: tag, aggregate: nil, bounds: %{evolve_keys?: false}},
+         answer
+       )
        when not is_nil(tag) do
     answer
   end
