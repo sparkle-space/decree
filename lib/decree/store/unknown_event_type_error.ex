@@ -6,7 +6,10 @@ defmodule Decree.Store.UnknownEventTypeError do
 
   The error names the event's type and number, never its data. A subscription does not raise
   it: it holds before the event and retries until an instance that knows the type delivers
-  it (see `c:Decree.Store.subscribe_to_stream/4`).
+  it (see `c:Decree.Store.subscribe_to_stream/4`). A subscription with `query:` holds the same
+  way, whether its query names the type or not: it reads the store's stored types with its
+  events. It does not read an event of a known type its query does not name, so it does not
+  hold on one that cannot be deserialized.
   """
 
   defexception [:type, :event_number]

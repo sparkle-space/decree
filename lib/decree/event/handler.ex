@@ -214,6 +214,37 @@ defmodule Decree.Event.Handler do
 
   This will ensure the handler only receives events appended to that stream.
 
+  ### Subscribing to the events it handles
+
+  `subscribe_to: :handled_types` subscribes the handler to every stream, as `:all` does, but
+  its catch-up reads only the events its `handle/2` heads can match: the types
+  `__handled_types__/0` answers (see "Handled types" below), named through
+  `Decree.Query.types/1`, as a `Decree.EventStore.subscribe_to/6` query source
+  (sparkle-space/sparklespace#9636):
+
+      defmodule MyApp.RegistrationNotifier do
+        use Decree.Event.Handler,
+          application: MyApp.App,
+          name: __MODULE__,
+          subscribe_to: :handled_types
+
+        def handle(%MyApp.AccountRegistered{handle: handle}, _metadata) do
+          IO.puts("registered " <> handle)
+        end
+      end
+
+  The subscription is the `$all` subscription of the handler's name, so a handler moves
+  between `:all` and `:handled_types` with no reset. It still holds before an event of a type
+  this node does not know. It no longer holds on a corrupt event of a type it does not handle,
+  since it never reads one. When the `Decree.Event.Upcaster` protocol is not consolidated it
+  reads every event, as with `:all`, and logs a warning.
+
+  A handler can opt in only when its heads close over a type set. On `use`, a head that can
+  match an event whose type it does not name, a `handle_batch/1` callback, or heads that name
+  no event are a `CompileError` naming the module and the head's line. Passed to
+  `start_link/1` or set by `init/1` instead, each is an `ArgumentError` when it starts.
+  `subscribe_to:` also takes a `{:query, items}` source directly.
+
   If the stream is hard deleted and an append to its uuid creates it again, from
   version 1, the handler handles the recreated events: its subscription follows the
   stream and tells it (`{:subscription_stream_recreated, subscription}`), and it forgets
@@ -465,6 +496,27 @@ defmodule Decree.Event.Handler do
   expanded first argument and its list of guards (`[]` without one). Decree's own catch-all
   is not in it, and a `handle_batch/1` handler answers `[]`. It is for a tool that checks what
   a handler's heads match, so it reads the compiled heads rather than the source.
+
+  ### Handled types
+
+  Every handler also answers `__handled_types__/0`, the event types its heads can match,
+  reduced at compile time from the same clauses (sparkle-space/sparklespace#9636):
+
+    * `{:closed, modules}`, sorted and each once, when every head names its struct modules
+      or is a no-op catch-all. A literal `%Mod{}` or `%{__struct__: Mod}` is its module,
+      whatever fields it pins and whatever its guards say. A struct-name variable
+      (`%module{}`, `%{__struct__: module}`) is closed when the guards narrow that variable:
+      `module in [A, B]`, `module == A` or `module === A`, either side, `and` with anything,
+      and several `when` guards unioned. A bare variable head with no guard is a no-op when
+      its body is `:ok`.
+    * `{:open, kinds}` otherwise: the kinds of the heads that can match an event whose type
+      they do not name, sorted and each once. A kind is `{:fields, keys}` when the head's
+      struct-variable, `%_{...}` or map pattern names field keys, and `:all` when it names
+      none, for `not in`, a guard on another variable, `or` with an unknown side, and a
+      bare catch-all with any other body. A `handle_batch/1` handler answers
+      `{:open, [:all]}`.
+
+  A head is never narrowed by guessing: a shape not listed is open.
 
   Every module that uses the handler, and so every `Decree.Projections.Ecto` projector, also
   persists the attribute `decree_event_handler: [true]`, read back as
@@ -818,6 +870,14 @@ defmodule Decree.Event.Handler do
 
         - :subscribe_to - which stream to subscribe to can be either `:all` to
           subscribe to all events or a named stream (default: `:all`).
+          `:handled_types` subscribes to all events but reads only those of the types
+          its heads handle, and `{:query, items}` to those of the items' types (see
+          "Subscribing to the events it handles").
+
+        - :subscription_opts - options handed to the event store subscription, as
+          `Decree.EventStore.subscribe_to/6` takes them (for example `selector:`,
+          `checkpoint_threshold:` or `max_size:`; see `c:Decree.Store.subscribe_to_stream/4`).
+          `:batch_size` sets its `buffer_size:`.
 
         - :batch_size - controls the Decree.Store subscription's in-flight buffer
           size. When `batch_timeout` is also set, this is the maximum number of
