@@ -49,8 +49,9 @@ defmodule Decree.Store.SnapshotRolloutTest do
 
         {:ok, conn} = config |> Config.default_postgrex_opts() |> Postgrex.start_link()
 
-        # The premise: the store is at 1.11.0, and its legacy table is gone.
-        assert store_version(conn, schema) == [1, 11, 0]
+        # The premise: the store is at the latest version, 1.12.0, past 1.11.0, which
+        # dropped its legacy table, and the table is gone.
+        assert store_version(conn, schema) == [1, 12, 0]
         assert legacy_table(conn, schema) == nil
 
         [conn: conn, schema: schema, source_uuid: stream!(conn, schema)]
