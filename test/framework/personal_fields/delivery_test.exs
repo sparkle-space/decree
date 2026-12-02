@@ -402,6 +402,42 @@ defmodule Decree.PersonalFields.DeliveryTest do
 
       assert_nothing_shown(log, plaintext)
     end
+
+    for {mode, pg_code, class} <- [
+          {"admin_shutdown", "57P01", :unavailable},
+          {"unique_violation", "23505", :rejected}
+        ] do
+      test "`error/3` gets a database error's SQLSTATE and class (#{mode}), and nothing else",
+           context do
+        %{leak: leak, plaintext: plaintext} = context
+        leak.(unquote(mode))
+
+        log = failing_run(LeakyReporting)
+
+        assert_received {:error_handed, {:error, %RedactedError{} = error}, _event,
+                         %FailureContext{stacktrace: stacktrace}}
+
+        assert Map.from_struct(error) == %{
+                 __exception__: true,
+                 type: Postgrex.Error,
+                 pg_code: unquote(pg_code),
+                 class: unquote(class)
+               }
+
+        shown =
+          inspect({error, stacktrace}, limit: :infinity, printable_limit: :infinity) <>
+            Exception.message(error) <> log
+
+        for leaked <-
+              [plaintext, "secret.example", "pg_message_of_", "Key (email)"] ++
+                ["pg_table_of_", "pg_column_of_", "pg_constraint_of_", "pg_hint_of_"] ++
+                ["pg_query_of_"] do
+          refute shown =~ leaked
+        end
+
+        assert_nothing_shown(log, plaintext)
+      end
+    end
   end
 
   describe "a handler that keeps a decrypted value as its state" do

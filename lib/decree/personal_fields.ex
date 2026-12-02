@@ -30,8 +30,8 @@ defmodule Decree.PersonalFields do
       `Decree.PersonalFields.Aggregate`, and those are decrypted in its fold.
 
     - **Decisions.** A `Decree.Decision` lists the events it reads the same way, and those
-      reach `evolve/2` and `followup_query/3` decrypted, body only. Every other event reaches
-      them as stored. There is no snapshot.
+      reach the fold, `evolve/2` or `evolve/3`, and `followup_query/3` decrypted, body only.
+      Every other event reaches them as stored. There is no snapshot.
 
     - **Rules.** A `Decree.Decision.Rule` lists the events it reads the same way, and those
       reach `followup_query/3` and `execute/2` decrypted, body only. See "Personal fields" there.
