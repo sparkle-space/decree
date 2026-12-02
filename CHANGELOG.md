@@ -1,8 +1,10 @@
 # Changelog
 
-decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.4.0` to take patches only.
+decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.5.0` to take patches only.
 
 ## Unreleased
+
+## 0.5.0 (2026-12-02)
 
 New public API: query subscriptions, a store migration and a handler option. Nothing is removed and every default is unchanged: an application on 0.4.x that does not opt in runs as before (sparkle-space/sparklespace#9636).
 
