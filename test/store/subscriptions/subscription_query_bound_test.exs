@@ -113,6 +113,60 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
       assert %Storage.Subscription{last_seen: 5} = row(conn, name)
       refute_received {:events, _events}
     end
+
+    # A bound is applied once the read's rows are all sent. Only a sent event is in flight,
+    # where the checkpoint waits for its ack, so a bound tracked while rows are still queued
+    # (no subscriber connected) would let the checkpoint pass them. Driven through
+    # `SubscriptionFsm` directly, as no `Subscription` reads with no subscriber connected.
+    test "waits for the read's rows to be sent", %{
+      conn: conn,
+      schema: schema,
+      serializer: serializer,
+      subscription_name: name
+    } do
+      :ok =
+        TestEventStore.append_to_stream(UUID.uuid4(), 0, [
+          known_event(1),
+          known_event(2),
+          unconsumed_event(3),
+          unconsumed_event(4)
+        ])
+
+      fsm =
+        "$all"
+        |> SubscriptionFsm.new(name,
+          conn: conn,
+          event_store: TestEventStore,
+          schema: schema,
+          serializer: serializer,
+          buffer_size: 10,
+          query: [@consumed]
+        )
+        |> SubscriptionFsm.subscribe()
+        |> SubscriptionFsm.catch_up()
+
+      # Both rows queued, none sent: the checkpoint has not moved.
+      assert %SubscriptionFsm{data: %SubscriptionState{queue_size: 2, last_ack: 0}} = fsm
+      assert %Storage.Subscription{last_seen: last_seen} = row(conn, name)
+      assert last_seen in [nil, 0]
+
+      fsm = SubscriptionFsm.connect_subscriber(fsm, self(), [])
+
+      assert_receive {:events, [%RecordedEvent{event_number: 1}, %RecordedEvent{event_number: 2}]}
+      assert %SubscriptionFsm{data: %SubscriptionState{queue_size: 0, last_ack: 0}} = fsm
+
+      fsm = ack(fsm, 2)
+
+      assert %SubscriptionFsm{data: %SubscriptionState{last_ack: 4}} = fsm
+      assert %Storage.Subscription{last_seen: 4} = row(conn, name)
+    end
+  end
+
+  defp ack(fsm, number) do
+    case SubscriptionFsm.ack(fsm, number, self()) do
+      {_reply, %SubscriptionFsm{} = fsm} -> fsm
+      %SubscriptionFsm{} = fsm -> fsm
+    end
   end
 
   defp catch_up(%SubscriptionFsm{state: :subscribed} = fsm, _reads), do: fsm
