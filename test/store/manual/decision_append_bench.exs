@@ -482,14 +482,32 @@ defmodule Bench do
     true = String.starts_with?(config[:database], "decree_bench_")
     :ok = Database.create(config)
 
-    conn = connect(config)
-    {:ok, _} = Initializer.run!(conn, config)
-    GenServer.stop(conn)
+    # The database is ours from here on: a failed initializer drops it before re-raising.
+    try do
+      conn = connect(config)
+
+      try do
+        {:ok, _} = Initializer.run!(conn, config)
+      after
+        GenServer.stop(conn)
+      end
+    catch
+      kind, reason ->
+        drop_database(config)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
   def drop_database(config) do
     true = String.starts_with?(config[:database], "decree_bench_")
-    Database.drop(config)
+
+    case Database.drop(config) do
+      :ok ->
+        IO.puts("\ndropped database #{config[:database]}")
+
+      {:error, reason} ->
+        IO.puts("\ncould not drop database #{config[:database]}: #{inspect(reason)}")
+    end
   end
 
   def connect(config) do
@@ -829,21 +847,40 @@ defmodule Bench do
             }
           end
 
-        :ok = Bench.Store.append_to_stream("bpre-" <> id, :no_stream, events)
+        Bench.Store.append_to_stream("bpre-" <> id, :no_stream, events)
       end,
       max_concurrency: 16,
       timeout: :infinity
     )
-    |> Stream.run()
+    |> Enum.each(fn
+      {:ok, :ok} -> :ok
+      other -> raise "preload append failed: #{inspect(other)}"
+    end)
   end
 
   # Each writer's `Seeded` event, its aggregates, its decision streams and its store streams,
   # created before anything is measured. Answers what refused.
   def setup_writers!(identities) do
     identities
-    |> Task.async_stream(&setup_writer/1, max_concurrency: 16, timeout: :infinity)
-    |> Enum.flat_map(fn {:ok, failures} -> failures end)
+    |> Task.async_stream(&guarded(fn -> setup_writer(&1) end),
+      max_concurrency: 16,
+      timeout: :infinity
+    )
+    |> Enum.flat_map(fn {:ok, failures} -> unguarded!(failures) end)
   end
+
+  # A raise in a linked task kills the main process past every `after`, so the database would
+  # stay. A task body answers its raise instead, and the caller raises it again.
+  defp guarded(fun) do
+    {:ok, fun.()}
+  catch
+    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+  end
+
+  defp unguarded!({:ok, value}), do: value
+
+  defp unguarded!({:raised, kind, reason, stacktrace}),
+    do: :erlang.raise(kind, reason, stacktrace)
 
   defp setup_writer(%{writer: writer} = id) do
     seeded = %EventData{
@@ -1012,15 +1049,17 @@ defmodule Bench do
     identities
     |> Task.async_stream(
       fn id ->
-        case mode do
-          mode when mode in @dispatch_modes -> call(mode, id)
-          mode -> closed_writer(mode, id, 1) |> hd() |> elem(1)
-        end
+        guarded(fn ->
+          case mode do
+            mode when mode in @dispatch_modes -> call(mode, id)
+            mode -> closed_writer(mode, id, 1) |> hd() |> elem(1)
+          end
+        end)
       end,
       max_concurrency: length(identities),
       timeout: :infinity
     )
-    |> Enum.map(fn {:ok, answer} -> answer end)
+    |> Enum.map(fn {:ok, answer} -> unguarded!(answer) end)
     |> Enum.reject(&(&1 == :ok))
     |> Enum.map(&label/1)
     |> Enum.frequencies()
@@ -1067,14 +1106,20 @@ defmodule Bench do
   defp measured(config, row, ids, fun) do
     before = deadlocks(config)
     pid = start_app(config)
-    warm = warm_up(row.mode, ids)
-    run = System.unique_integer([:positive, :monotonic])
 
-    :ets.insert(:bench_run, {:current, run})
-    result = fun.()
-    :ets.delete(:bench_run, :current)
+    # A raise stops the application anyway, so the store pool lets go of the database.
+    {warm, run, result} =
+      try do
+        warm = warm_up(row.mode, ids)
+        run = System.unique_integer([:positive, :monotonic])
 
-    stop_app(pid)
+        :ets.insert(:bench_run, {:current, run})
+        {warm, run, fun.()}
+      after
+        :ets.delete(:bench_run, :current)
+        stop_app(pid)
+      end
+
     deadlocks = deadlocks(config) - before
 
     row
@@ -1435,7 +1480,6 @@ defmodule Bench do
         IO.puts("\nkept database #{database}")
       else
         drop_database(config)
-        IO.puts("\ndropped database #{database}")
       end
 
       IO.puts(
@@ -1454,24 +1498,29 @@ defmodule Bench do
 
     pid = start_app(config)
 
-    {preload_us, :ok} =
-      :timer.tc(fn -> preload!(opts.preload_streams, opts.preload_events) end)
+    # A raise stops the application anyway, so the store pool lets go of the database.
+    setup_failures =
+      try do
+        {preload_us, :ok} =
+          :timer.tc(fn -> preload!(opts.preload_streams, opts.preload_events) end)
 
-    IO.puts(
-      "\npreloaded #{opts.preload_streams} streams x #{opts.preload_events} events in " <>
-        "#{Float.round(preload_us / 1_000_000, 1)} s"
-    )
+        IO.puts(
+          "\npreloaded #{opts.preload_streams} streams x #{opts.preload_events} events in " <>
+            "#{Float.round(preload_us / 1_000_000, 1)} s"
+        )
 
-    for stream_uuid <- controls do
-      :ok = Bench.Store.append_to_stream(stream_uuid, :no_stream, [store_event(stream_uuid)])
-    end
+        for stream_uuid <- controls do
+          :ok = Bench.Store.append_to_stream(stream_uuid, :no_stream, [store_event(stream_uuid)])
+        end
 
-    # The families the items' tags need: `command` for a decision's command item, and `entity`
-    # for `bwriter:` and `slot:`, which are no named family.
-    Decree.TagIndexFixtures.enable!(Bench.App, [{"command", nil}, {"entity", nil}])
+        # The families the items' tags need: `command` for a decision's command item, and
+        # `entity` for `bwriter:` and `slot:`, which are no named family.
+        Decree.TagIndexFixtures.enable!(Bench.App, [{"command", nil}, {"entity", nil}])
 
-    setup_failures = setup_writers!(identities)
-    stop_app(pid)
+        setup_writers!(identities)
+      after
+        stop_app(pid)
+      end
 
     if setup_failures != [] do
       raise "setup refused: #{inspect(Enum.frequencies(setup_failures))}"
