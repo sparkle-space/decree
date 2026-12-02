@@ -13,7 +13,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
 
   import Decree.Store.SubscriptionHelpers, only: [wait_for_lock_pool: 1]
 
-  alias Decree.Store.{EventFactory, RecordedEvent, UUID}
+  alias Decree.Store.{EventFactory, MonitoredServer, RecordedEvent, Storage, UUID}
   alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm, SubscriptionState}
 
   @standby :standby_store
@@ -54,6 +54,10 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
       :ok = TestEventStore.append_to_stream(UUID.uuid4(), 0, EventFactory.create_events(1))
 
       assert_receive {:standby, {:events, [%RecordedEvent{event_number: 1}]}}
+
+      # Subscribed, it is no longer registered as a standby.
+      assert %Subscription{standby: nil} = :sys.get_state(standby)
+      assert [] = Registry.select(registry(@standby), [{{{:standby, :_}, :_, :_}, [], [true]}])
     end
 
     test "hands it over when the owner's subscription is stopped", %{subscription_name: name} do
@@ -68,6 +72,113 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
       :ok = TestEventStore.stop_subscription(owner)
 
       assert_receive {:standby, {:subscribed, ^standby}}, @handover
+    end
+  end
+
+  describe "the announcement" do
+    test "wakes only a standby whose last attempt found the lock taken", %{
+      subscription_name: name
+    } do
+      start_supervised!({TestEventStore, name: :failing_store, schema: "public"},
+        id: :failing_store
+      )
+
+      wait_for_lock_pool(:failing_store)
+
+      owner_subscriber = forwarder(:owner)
+      owner = subscribe(TestEventStore, name, owner_subscriber)
+      assert_receive {:owner, {:subscribed, ^owner}}
+
+      standby = subscribe(@standby, name, forwarder(:standby))
+      assert_refused(standby)
+
+      failing = subscribe(:failing_store, name, forwarder(:failing))
+
+      assert %Subscription{standby: id} = :sys.get_state(failing)
+      assert is_integer(id)
+
+      # Its lock pool goes down for the store's restart delay, so its next attempt fails
+      # otherwise, and it waits the backoff that attempt drew.
+      [:failing_store, Decree.Store.AdvisoryLocks, Postgrex]
+      |> Module.concat()
+      |> MonitoredServer.whereis()
+      |> Process.exit(:kill)
+
+      :ok = Decree.Store.SubscriptionHelpers.attempt_subscribe(failing)
+
+      assert %Subscription{
+               standby: nil,
+               subscribe_timer: {_ref, backoff_due_at, _token},
+               subscription: %SubscriptionFsm{
+                 data: %SubscriptionState{subscribe_failures: 1, standby_id: nil}
+               }
+             } = :sys.get_state(failing)
+
+      :erlang.trace(failing, true, [:receive])
+
+      Process.exit(owner_subscriber, :shutdown)
+
+      # The announcement went out: the healthy standby took the lock.
+      assert_receive {:standby, {:subscribed, ^standby}}, @handover
+
+      # It did not reach the one in backoff, which is not registered as a standby.
+      refute_received {:trace, ^failing, :receive, {:standby_released, _id}}
+      refute_received {:failing, {:subscribed, _subscription}}
+
+      # Nor would it shorten its wait: a timer that fired since was re-armed later.
+      send(failing, {:standby_released, id})
+
+      assert %Subscription{subscribe_timer: {_ref, due_at, _token}} = :sys.get_state(failing)
+      assert due_at >= backoff_due_at
+    end
+
+    test "for an id with no standby, or a payload that is no id, is harmless", %{
+      conn: conn,
+      subscription_name: name
+    } do
+      connection = Module.concat([TestEventStore, Postgrex, Notifications])
+      before = GenServer.whereis(connection)
+
+      channel = Storage.Lock.released_channel("public")
+
+      for payload <- ["999999999", "-1", "", "garbage", "1,2,3"] do
+        Postgrex.query!(conn, "SELECT pg_notify($1, $2)", [channel, payload])
+      end
+
+      # A notification on the events channel is still delivered, after them.
+      subscriber = forwarder(:owner)
+      owner = subscribe(TestEventStore, name, subscriber)
+      assert_receive {:owner, {:subscribed, ^owner}}
+
+      :ok = TestEventStore.append_to_stream(UUID.uuid4(), 0, EventFactory.create_events(1))
+
+      assert_receive {:owner, {:events, [%RecordedEvent{event_number: 1}]}}
+      assert GenServer.whereis(connection) == before
+    end
+
+    test "names the released key, on the store's schema-qualified channel", %{
+      postgrex_config: postgrex_config
+    } do
+      listener = start_supervised!({Postgrex.Notifications, postgrex_config})
+      ref = Postgrex.Notifications.listen!(listener, "public.subscription_released")
+
+      locks = Module.concat(TestEventStore, Decree.Store.AdvisoryLocks)
+      test = self()
+
+      owner =
+        spawn(fn ->
+          send(test, {:locked, Decree.Store.AdvisoryLocks.try_advisory_lock(locks, 4_242)})
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive {:locked, {:ok, _lock_ref}}
+
+      refute_receive {:notification, _pid, ^ref, _channel, _payload}
+
+      Process.exit(owner, :kill)
+
+      assert_receive {:notification, _pid, ^ref, "public.subscription_released", "4242"},
+                     @handover
     end
   end
 
@@ -93,6 +204,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
 
     refute_received {:standby, {:subscribed, ^standby}}
   end
+
+  defp registry(event_store),
+    do: Module.concat([event_store, Decree.Store.Subscriptions.Registry])
 
   defp forwarder(tag) do
     test = self()

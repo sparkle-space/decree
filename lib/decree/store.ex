@@ -1875,7 +1875,19 @@ defmodule Decree.Store do
 
   A subscription that finds the lock taken by another instance tries again after the
   full `subscription_retry_interval`, without logging, so idle standby instances do
-  not poll. Any other failed attempt to subscribe, such as a lock connection that is
+  not poll. It tries sooner when the lock is released: an instance whose subscriber
+  stops, whose subscription is stopped, or whose subscription holds (before an event of
+  a type it does not know, or one it cannot deserialize) unlocks the subscription's lock on its live lock session and
+  announces it with a Postgres `NOTIFY` on `<schema>.subscription_released`. Every
+  instance's notifications connection listens on that channel beside `<schema>.events`
+  (no extra connection), and the standby of that subscription tries again after a wait
+  drawn at random up to half a second. The announcement grants nothing: the standby
+  still takes the lock as any attempt does, and one that finds it taken again waits the
+  full interval. A lock lost with its session (the lock connection drops, the database
+  restarts, the instance's lock pool is ended) is not announced, and an instance that
+  stops as a whole may end its lock session before it announces its releases; standbys
+  then take the lock after their interval, as an instance without the announcement (an
+  older decree) always does. Any other failed attempt to subscribe, such as a lock connection that is
   not up yet, is retried after a wait drawn at random between half of and the whole
   of a backoff from one second, doubling up to that interval, so subscriptions that
   failed together do not retry in step; a warning names the reason and the wait once

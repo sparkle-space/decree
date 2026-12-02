@@ -25,8 +25,35 @@ defmodule Decree.Store.Subscriptions.Subscription do
     # The pending head-check timer, as `{ref, token}` with `token` the one in its
     # `{:check_head, token}` message, or `nil`. There is at most one (see
     # `arm_head_check/1`).
-    :head_check_timer
+    :head_check_timer,
+    # The `subscription_id` this process is registered under as a standby (see
+    # `sync_standby/1`), or `nil`.
+    :standby
   ]
+
+  # The longest wait, in milliseconds, before a standby woken by the announced release of
+  # its lock tries to take it: each draws its wait at random up to this, so the standbys of
+  # several instances, and of many subscriptions released together, do not all query at
+  # one instant.
+  @standby_wake_max 500
+
+  @doc """
+  The announced release of the subscription lock `payload` (its `subscription_id`, in
+  decimal, as `Decree.Store.Storage.Lock.notify_released/3` sends it): wake this event
+  store instance's standby for it, if it has one. Any other payload, or an id with no
+  standby here, does nothing.
+  """
+  def standby_released(registry, payload) when is_binary(payload) do
+    with {subscription_id, ""} <- Integer.parse(payload),
+         [{pid, _value}] <- Registry.lookup(registry, standby_key(subscription_id)) do
+      send(pid, {:standby_released, subscription_id})
+    end
+
+    :ok
+  rescue
+    # The registry is not running: the instance is stopping.
+    ArgumentError -> :ok
+  end
 
   def start_link(opts) do
     {start_opts, subscription_opts} =
@@ -138,6 +165,29 @@ defmodule Decree.Store.Subscriptions.Subscription do
   # wait.
   @impl GenServer
   def handle_info({:subscribe_to_stream, _token}, %Subscription{} = state) do
+    {:noreply, state}
+  end
+
+  # The instance holding this standby's lock released it (`standby_released/2`): attempt
+  # after a short random wait rather than the rest of the full interval, unless an attempt
+  # is due sooner. The attempt still has to take the lock; one that finds it taken again
+  # waits the full interval. A wake for an id this process no longer waits on as a standby
+  # (it subscribed, failed otherwise, or the row changed) is ignored.
+  @impl true
+  def handle_info(
+        {:standby_released, subscription_id},
+        %Subscription{standby: subscription_id} = state
+      )
+      when is_integer(subscription_id) do
+    Logger.debug(describe(state) <> " woken by the release of its lock")
+
+    wait = :rand.uniform(@standby_wake_max + 1) - 1
+
+    noreply(arm_subscribe_timer(state, wait))
+  end
+
+  @impl true
+  def handle_info({:standby_released, _subscription_id}, %Subscription{} = state) do
     {:noreply, state}
   end
 
@@ -385,6 +435,68 @@ defmodule Decree.Store.Subscriptions.Subscription do
     %Subscription{state | subscription: subscription}
     |> handle_subscription_state()
     |> arm_head_check()
+    |> sync_standby()
+  end
+
+  # A subscription parked because its last attempt found the lock taken by another
+  # instance is a standby for that lock's `subscription_id`: it is registered under it in
+  # the instance's subscriptions registry, so that the announced release of the lock
+  # reaches it alone (`standby_released/2`). It is unregistered once it is anything else:
+  # subscribed, held, failing for another reason, or stopped (the registry drops a stopped
+  # process by itself).
+  defp sync_standby(%Subscription{standby: registered} = state) do
+    case standby_id(state) do
+      ^registered ->
+        state
+
+      wanted ->
+        state
+        |> unregister_standby()
+        |> register_standby(wanted)
+    end
+  end
+
+  defp standby_id(%Subscription{
+         subscription: %SubscriptionFsm{
+           state: fsm,
+           data: %SubscriptionState{standby_id: id, subscribe_failures: 0}
+         }
+       })
+       when fsm in [:initial, :disconnected] and is_integer(id),
+       do: id
+
+  defp standby_id(%Subscription{}), do: nil
+
+  defp unregister_standby(%Subscription{standby: nil} = state), do: state
+
+  defp unregister_standby(%Subscription{standby: id} = state) do
+    :ok = Registry.unregister(registry(state), standby_key(id))
+
+    %Subscription{state | standby: nil}
+  rescue
+    # The registry is not running: the instance is stopping.
+    ArgumentError -> %Subscription{state | standby: nil}
+  end
+
+  defp register_standby(%Subscription{} = state, nil), do: state
+
+  # Should the key be taken (not by this process: it holds one key at most), the
+  # subscription waits its interval, as before; the next pass tries again.
+  defp register_standby(%Subscription{} = state, id) do
+    case Registry.register(registry(state), standby_key(id), nil) do
+      {:ok, _owner} -> %Subscription{state | standby: id}
+      {:error, {:already_registered, _pid}} -> state
+    end
+  rescue
+    ArgumentError -> state
+  end
+
+  defp standby_key(subscription_id), do: {:standby, subscription_id}
+
+  defp registry(%Subscription{subscription: %SubscriptionFsm{data: data}}) do
+    %SubscriptionState{event_store: event_store} = data
+
+    Module.concat([event_store, Decree.Store.Subscriptions.Registry])
   end
 
   # A subscribed subscription with no head check pending arms one, after a wait drawn by
@@ -427,21 +539,7 @@ defmodule Decree.Store.Subscriptions.Subscription do
          %Subscription{subscription: %SubscriptionFsm{state: fsm, data: data}} = state
        )
        when fsm in [:initial, :disconnected, :held] do
-    wait = SubscriptionFsm.resubscribe_wait(data)
-    due_at = System.monotonic_time(:millisecond) + wait
-
-    case state do
-      %Subscription{subscribe_timer: {_ref, pending_due_at, _token}}
-      when pending_due_at <= due_at ->
-        state
-
-      %Subscription{} ->
-        state = cancel_subscribe_timer(state)
-        token = make_ref()
-        ref = Process.send_after(self(), {:subscribe_to_stream, token}, wait)
-
-        %Subscription{state | subscribe_timer: {ref, due_at, token}}
-    end
+    arm_subscribe_timer(state, SubscriptionFsm.resubscribe_wait(data))
   end
 
   defp handle_subscription_state(
@@ -477,6 +575,24 @@ defmodule Decree.Store.Subscriptions.Subscription do
 
   # No-op for all other subscription states.
   defp handle_subscription_state(%Subscription{} = state), do: state
+
+  # Arm the subscribe timer to fire after `wait`, unless one pending is due no later.
+  defp arm_subscribe_timer(%Subscription{} = state, wait) do
+    due_at = System.monotonic_time(:millisecond) + wait
+
+    case state do
+      %Subscription{subscribe_timer: {_ref, pending_due_at, _token}}
+      when pending_due_at <= due_at ->
+        state
+
+      %Subscription{} ->
+        state = cancel_subscribe_timer(state)
+        token = make_ref()
+        ref = Process.send_after(self(), {:subscribe_to_stream, token}, wait)
+
+        %Subscription{state | subscribe_timer: {ref, due_at, token}}
+    end
+  end
 
   defp cancel_subscribe_timer(%Subscription{subscribe_timer: nil} = state), do: state
 

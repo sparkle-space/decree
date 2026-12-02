@@ -4,6 +4,14 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+An additive change, so the next release is a patch: no public API is removed or renamed, no store schema changes, and every default is as before.
+
+- **A standby takes a released subscription within a second, not after its retry interval.** A persistent subscription delivers only while its instance holds the subscription's advisory lock, and the same subscription on another instance waited the full `subscription_retry_interval` (one minute by default) between attempts, so a subscription whose owner stopped went undelivered for up to that long, once per hand-over in a rolling deploy. Now an instance that unlocks a subscription's lock on its live lock session (its subscriber stops, its subscription is stopped, or the subscription holds before an event it cannot read) announces it with a Postgres `NOTIFY` on `<schema>.subscription_released`, after the unlock, with the lock's key, the subscription's row id, as the payload. Each instance's notifications connection listens on that channel in the same `LISTEN` query as `<schema>.events`, so no connection is added, and wakes its own standby for that subscription, which tries the lock after a wait drawn at random up to 500 ms. The announcement grants nothing: the standby still takes the lock as any attempt does, and one that loses waits the full interval again. A standby in a failure backoff, a held subscription and a delivering one ignore it. A lock lost with its session is not announced, and an instance stopping as a whole may end its lock session before it announces its releases; a failed `NOTIFY` is logged as a warning and changes nothing else. In each case the standbys wait their interval, as before. (sparkle-space/sparklespace#9037)
+
+### Upgrading from 0.6.0
+
+Nothing is required. A mixed fleet is fine: an instance on 0.6.0 or earlier neither announces nor listens, so a hand-over from it, or to it, waits the retry interval as before. The channel is the store's schema followed by `.subscription_released`, so a schema name longer than 41 bytes makes the channel name too long for `NOTIFY`: the release is then not announced (a warning is logged) and standbys wait their interval.
+
 ## 0.6.0 (2026-12-02)
 
 New public API in `Decree.Decision`, and two new fields on `Decree.PersonalFields.RedactedError`, so the next release is a minor. Nothing is removed: a decision on `evolve/2` compiles and answers as before, and no store schema changes.

@@ -50,6 +50,13 @@ defmodule Decree.Store.Subscriptions.SubscriptionState do
     # `subscribe_failures` is 0: set and cleared together, so failures above 0 always
     # have a drawn wait (see `SubscriptionFsm.resubscribe_wait/1`).
     subscribe_wait: nil,
+    # The `subscription_id` of the row whose lock the last subscribe attempt found taken
+    # by another instance, `nil` when the last attempt did anything else or none has run.
+    # While parked with it set, the subscription is a standby, and the announced release of
+    # that lock wakes it (see `Subscription`, sparkle-space/sparklespace#9037). Unlike
+    # `subscription_id`, which stays `nil` until the lock is first taken, nothing writes
+    # by it.
+    standby_id: nil,
     subscribers: %{},
     partitions: %{},
     acknowledged_event_numbers: MapSet.new(),

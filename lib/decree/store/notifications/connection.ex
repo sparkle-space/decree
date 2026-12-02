@@ -16,6 +16,13 @@ defmodule Decree.Store.Notifications.Connection do
   channel and sends each notification to the `Decree.Store.Notifications.Listener` as
   `{:notification, pid, nil, channel, payload}`.
 
+  Given a `:release_channel` (the store's `<schema>.subscription_released`) and a
+  `:standby_registry`, it listens on that channel too, in the same `LISTEN` query, and
+  hands each notification on it to `Decree.Store.Subscriptions.Subscription.standby_released/2`
+  rather than to the Listener: an advisory lock another instance released wakes this
+  instance's standby for it (sparkle-space/sparklespace#9037). Without one it listens on
+  `:channel` alone.
+
   On every connect it listens by itself once the Listener is registered; until then the
   Listener's `listen/2` call issues the `LISTEN`. `listen/2` answers `:ok` once the
   connection listens, and `:eventually` while it is disconnected, or when the `LISTEN` it
@@ -35,6 +42,7 @@ defmodule Decree.Store.Notifications.Connection do
   require Logger
 
   alias Decree.Store.LogTerms
+  alias Decree.Store.Subscriptions.Subscription
   alias Postgrex.SimpleConnection
 
   @keepalive_interval 5_000
@@ -43,10 +51,19 @@ defmodule Decree.Store.Notifications.Connection do
   def start_link(opts) do
     {listener, opts} = Keyword.pop!(opts, :listener)
     {channel, opts} = Keyword.pop!(opts, :channel)
+    {release_channel, opts} = Keyword.pop(opts, :release_channel)
+    {standby_registry, opts} = Keyword.pop(opts, :standby_registry)
     {interval, opts} = Keyword.pop(opts, :idle_interval, @keepalive_interval)
     timeout = Keyword.get(opts, :timeout, @timeout)
 
-    args = %{listener: listener, channel: channel, interval: interval, timeout: timeout}
+    args = %{
+      listener: listener,
+      channel: channel,
+      release_channel: release_channel,
+      standby_registry: standby_registry,
+      interval: interval,
+      timeout: timeout
+    }
 
     SimpleConnection.start_link(__MODULE__, args, Keyword.put(opts, :idle_interval, :infinity))
   end
@@ -132,6 +149,10 @@ defmodule Decree.Store.Notifications.Connection do
   end
 
   @impl true
+  def notify(channel, payload, %{release_channel: channel} = state) when is_binary(channel) do
+    Subscription.standby_released(state.standby_registry, payload)
+  end
+
   def notify(channel, payload, state) do
     case GenServer.whereis(state.listener) do
       nil -> :ok
@@ -141,8 +162,17 @@ defmodule Decree.Store.Notifications.Connection do
     :ok
   end
 
-  defp listen_query(state) do
+  # With a release channel, one query listens on both: it succeeds or fails as one, and
+  # its results arrive as one list.
+  defp listen_query(%{release_channel: nil} = state) do
     {:query, ~s(LISTEN #{quote_channel(state.channel)}), arm(state)}
+  end
+
+  defp listen_query(state) do
+    query =
+      ~s(LISTEN #{quote_channel(state.channel)}; LISTEN #{quote_channel(state.release_channel)})
+
+    {:query, query, arm(state)}
   end
 
   # As `Postgrex.Notifications` quotes a channel.

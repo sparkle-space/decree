@@ -65,13 +65,26 @@ defmodule Decree.Store.AdvisoryLocks do
   # available and queuing is disabled"), the owner of a lock attempt retries it from
   # about a second, doubling up to its retry interval, and nothing queued behind them
   # here (a disconnect, a pool or owner `:DOWN`) waits on the pool. A lock already
-  # taken is not a failure: its owner tries again after the full interval. The cleanup
+  # taken is not a failure: its owner tries again after the full interval, or at once
+  # when the lock's release is announced (below). The cleanup
   # driven by the connection listener, by owner `:DOWN`s and by an owner's own `unlock/3`
   # (a subscription holding before an event of an unknown type) does queue: it runs during
   # reconnects, when the connection is briefly unavailable, and failing it would end
   # the session on every disconnect. The listener's cleanup tells the owners of the
   # locks it handles before it queries, and an owner's `:DOWN` has no owner left to
   # tell.
+  #
+  # A key unlocked on its live session after its owner terminated, or by the owner's own
+  # `unlock/3`, is announced with a NOTIFY on `<schema>.subscription_released`, the key as
+  # its payload, sent on the same session after the unlock has returned
+  # (sparkle-space/sparklespace#9037). The notifications connection of every instance on
+  # the store listens on it and wakes its own standby for that subscription, which then
+  # tries the lock at once rather than after its full retry interval. The announcement
+  # carries no authority: the standby still has to take the lock, and a loser waits its
+  # interval again. It is best effort: a failed NOTIFY is logged and changes nothing
+  # else, and a lock lost with its session (a disconnect, a pool down or replaced) is not
+  # announced, as there is no session to send it on; standbys then take the lock after
+  # their interval, as before.
 
   use GenServer
 
@@ -534,9 +547,17 @@ defmodule Decree.Store.AdvisoryLocks do
   defp release_lock(%Lock{key: key, pool: lock_pool}, %State{} = state) do
     case whereis_pool(state) do
       {:ok, ^lock_pool} ->
-        case unlock_key(lock_pool, key, state) do
-          :ok -> state
-          {:error, error} -> end_session(state, lock_pool, {:unlock_failed, error})
+        case release_key(lock_pool, key, state) do
+          {:ok, true} ->
+            notify_released(lock_pool, key, state)
+
+            state
+
+          {:ok, false} ->
+            state
+
+          {:error, error} ->
+            end_session(state, lock_pool, {:unlock_failed, error})
         end
 
       # Its pool was replaced or is down, and its session with it.
@@ -559,6 +580,37 @@ defmodule Decree.Store.AdvisoryLocks do
     Storage.Lock.unlock(pool, key, schema: schema, timeout: query_timeout)
   catch
     :exit, reason -> {:error, reason}
+  end
+
+  # As `unlock_key/3`, answering `{:ok, true}` when the session held the key and unlocked
+  # it, `{:ok, false}` when it did not hold it.
+  defp release_key(pool, key, %State{} = state) do
+    %State{query_timeout: query_timeout, schema: schema} = state
+
+    Storage.Lock.release(pool, key, schema: schema, timeout: query_timeout)
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
+  # Tell standbys the key is free, on the session that just unlocked it, so the notify
+  # can only reach them after the unlock. Best effort: the unlock stands whatever this
+  # answers, and a standby that misses it takes the lock after its retry interval.
+  defp notify_released(pool, key, %State{} = state) do
+    %State{query_timeout: query_timeout, schema: schema} = state
+
+    case Storage.Lock.notify_released(pool, key, schema: schema, timeout: query_timeout) do
+      :ok -> :ok
+      {:error, error} -> notify_failed(error)
+    end
+  catch
+    :exit, reason -> notify_failed(reason)
+  end
+
+  defp notify_failed(reason) do
+    Logger.warning(
+      "Advisory lock released, but its release was not announced to standbys, due to: " <>
+        inspect(LogTerms.reduce(reason))
+    )
   end
 
   # The queries against the pool's pid return an exit (the pool died while the

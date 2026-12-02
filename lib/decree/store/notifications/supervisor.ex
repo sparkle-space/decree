@@ -6,7 +6,7 @@ defmodule Decree.Store.Notifications.Supervisor do
 
   use Supervisor
 
-  alias Decree.Store.{Config, MonitoredServer, Subscriptions}
+  alias Decree.Store.{Config, MonitoredServer, Storage, Subscriptions}
   alias Decree.Store.Notifications.{Connection, Listener, Publisher}
 
   def child_spec({event_store, _config} = init_arg) do
@@ -32,7 +32,14 @@ defmodule Decree.Store.Notifications.Supervisor do
 
     postgrex_notifications_config =
       Config.postgrex_notifications_opts(config, postgrex_notifications_conn) ++
-        [listener: listener_name, channel: schema <> ".events"]
+        [
+          listener: listener_name,
+          channel: schema <> ".events",
+          # Announced releases of subscription locks, which wake this instance's standbys
+          # (`Decree.Store.AdvisoryLocks`). The registry is started before this supervisor.
+          release_channel: Storage.Lock.released_channel(schema),
+          standby_registry: Module.concat([event_store, Subscriptions.Registry])
+        ]
 
     hibernate_after = Subscriptions.hibernate_after(event_store, config)
 
