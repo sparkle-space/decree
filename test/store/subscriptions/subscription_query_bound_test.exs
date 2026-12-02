@@ -161,6 +161,54 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
       assert %SubscriptionFsm{data: %SubscriptionState{last_ack: 4}} = fsm
       assert %Storage.Subscription{last_seen: 4} = row(conn, name)
     end
+
+    # The bound is applied once the rows are sent, not acknowledged: it waits behind every
+    # row still in flight, so the checkpoint never passes an unacknowledged row, even with
+    # events it skips between them.
+    test "never passes a sent row not yet acknowledged", %{
+      conn: conn,
+      schema: schema,
+      serializer: serializer,
+      subscription_name: name
+    } do
+      :ok =
+        TestEventStore.append_to_stream(UUID.uuid4(), 0, [
+          known_event(1),
+          unconsumed_event(2),
+          known_event(3),
+          unconsumed_event(4)
+        ])
+
+      fsm =
+        "$all"
+        |> SubscriptionFsm.new(name,
+          conn: conn,
+          event_store: TestEventStore,
+          schema: schema,
+          serializer: serializer,
+          buffer_size: 10,
+          query: [@consumed]
+        )
+        |> SubscriptionFsm.subscribe()
+        |> SubscriptionFsm.catch_up()
+        |> SubscriptionFsm.connect_subscriber(self(), [])
+
+      assert_receive {:events, [%RecordedEvent{event_number: 1}, %RecordedEvent{event_number: 3}]}
+      assert %SubscriptionFsm{data: %SubscriptionState{queue_size: 0, last_ack: 0}} = fsm
+      assert %Storage.Subscription{last_seen: last_seen} = row(conn, name)
+      assert last_seen in [nil, 0]
+
+      fsm = ack(fsm, 1)
+
+      assert %SubscriptionFsm{data: %SubscriptionState{last_ack: 1}} = fsm
+      assert %Storage.Subscription{last_seen: last_seen} = row(conn, name)
+      assert last_seen in [nil, 0, 1]
+
+      fsm = ack(fsm, 3)
+
+      assert %SubscriptionFsm{data: %SubscriptionState{last_ack: 4}} = fsm
+      assert %Storage.Subscription{last_seen: 4} = row(conn, name)
+    end
   end
 
   describe "the bound of a read that holds on one of its own rows" do
