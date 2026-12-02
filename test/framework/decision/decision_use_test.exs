@@ -3,9 +3,10 @@ defmodule Decree.Decision.UseTest do
 
   import Decree.BuildFixture, only: [build: 2]
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
 
   alias Decree.Aggregates.ExecutionContext
-  alias Decree.Decision.Dispatch
+  alias Decree.Decision.{Assertions, Dispatch}
   alias Decree.DecisionFixtures.{App, Claim, ClaimDecision, TightDecision}
   alias Decree.UUID
 
@@ -356,6 +357,88 @@ defmodule Decree.Decision.UseTest do
 
         assert Enum.any?(warnings, &(&1.message =~ "defines both `evolve/2` and `evolve/3`"))
       end)
+    end
+
+    # A fold a `use` after `use Decree.Decision` defines in its own `@before_compile`, which runs
+    # after decree's: `{decision, stderr}`. `written` is what the module body defines itself.
+    defp injecting_fold(injected, written) do
+      name = "Decree.Decision.UseTest.Injected#{System.unique_integer([:positive])}"
+
+      with_io(:stderr, fn ->
+        Code.eval_string("""
+        defmodule #{name}.Fold do
+          defmacro __using__(_opts) do
+            quote do
+              @before_compile #{name}.Fold
+            end
+          end
+
+          defmacro __before_compile__(_env) do
+            quote do
+              #{injected}
+            end
+          end
+        end
+
+        defmodule #{name} do
+          use Decree.Decision, create: false
+          use #{name}.Fold
+
+          def command_window_ms, do: 1
+          #{@keyed_query}
+          def initial_state, do: []
+          def decide(state, _command), do: {:error, {:folded, state}}
+          #{written}
+        end
+        """)
+
+        Module.concat([name])
+      end)
+    end
+
+    defp claim do
+      %Claim{command_id: UUID.uuid4(), claim_id: UUID.uuid4(), scope: "s"}
+    end
+
+    test "is read off the final module: a later hook's lone `evolve/3` keys the items" do
+      {decision, stderr} =
+        injecting_fold("def evolve(state, _event, keys), do: state ++ keys", "")
+
+      refute stderr =~ "evolve"
+      assert %{evolve_keys?: true} = decision.__decision__()
+
+      assert {:error, {:folded, [:k]}} =
+               Assertions.decision_result(decision, [{:event, [:k]}], claim())
+
+      capture_log(fn -> refute keyed_dispatch(decision) == {:error, :invalid_query} end)
+    end
+
+    test "is read off the final module: a later hook's `evolve/3` beside `evolve/2` warns" do
+      {decision, stderr} =
+        injecting_fold(
+          "def evolve(state, _event, keys), do: state ++ keys",
+          "def evolve(state, event), do: state ++ [event]"
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+
+      assert {:error, {:folded, [:event]}} =
+               Assertions.decision_result(decision, [:event], claim())
+
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    test "is read off the final module: a later hook's lone `evolve/2` folds with no warning" do
+      {decision, stderr} = injecting_fold("def evolve(state, event), do: state ++ [event]", "")
+
+      refute stderr =~ "evolve"
+      assert %{evolve_keys?: false} = decision.__decision__()
+
+      assert {:error, {:folded, [:event]}} =
+               Assertions.decision_result(decision, [:event], claim())
+
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
     end
 
     test "is either callback, each optional" do

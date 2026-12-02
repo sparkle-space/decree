@@ -95,7 +95,7 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedRaisingDecision do
 
   # A decision folding with `evolve/3` that does not use `Decree.PersonalFields.Aggregate`. Its
   # fold raises on a `Claimed` noted "raise" and has no clause for one noted "no clause", the
-  # keys among a clause error's arguments.
+  # keys among a clause error's arguments. `admit/2` and `decide/2` do what the script says.
   use Decree.Decision, create: false
 
   alias Decree.DecisionFixtures.Claimed
@@ -105,6 +105,13 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedRaisingDecision do
   def query(command, tag_context), do: command.script.query.(command, tag_context)
 
   def initial_state, do: []
+
+  def admit(state, command) do
+    case command.script do
+      %{admit: admit} -> admit.(state, command)
+      _script -> :ok
+    end
+  end
 
   def evolve(_state, %Claimed{note: "raise"}, _matched_keys) do
     raise ArgumentError, "the fold refused"
@@ -647,6 +654,64 @@ defmodule Decree.Decision.EvolveKeysTest do
 
       assert_redacted(command, ArgumentError, secret)
       assert stored("kraise-" <> command.claim_id, KeyedApp) == []
+    end
+  end
+
+  describe "a refusal from a decision on `evolve/3` that does not list its fold" do
+    # The reason is built from the key the fold put in the state, as a decision telling which
+    # item matched would build it.
+    setup do
+      attach_telemetry(@decision_events)
+
+      [secret: "secret-key-#{System.unique_integer([:positive])}"]
+    end
+
+    defp taken(state, _command) do
+      [{_event, [key]} | _] = state
+
+      {:error, {:taken, key}}
+    end
+
+    defp refusing_command(secret, opts) do
+      command = raising_command(secret, opts)
+      tag = "scope:" <> command.scope
+
+      seed(%Claimed{scope: command.scope, note: "held"}, [tag], KeyedApp)
+
+      command
+    end
+
+    defp assert_reduced(command, secret) do
+      answer = KeyedApp.dispatch(command)
+
+      assert_received {:middleware, :after_failure, %Pipeline{} = pipeline}
+
+      refute leaks?(answer, secret)
+      refute leaks?(pipeline, secret)
+      refute leaks?(flush_telemetry(), secret)
+
+      assert {:error, {:taken, :redacted}} = answer
+      assert {:error, {:taken, :redacted}} = pipeline.response
+    end
+
+    test "from `admit/2` is reduced", %{secret: secret} do
+      assert_reduced(refusing_command(secret, admit: &taken/2), secret)
+    end
+
+    test "from `decide/2` is reduced", %{secret: secret} do
+      assert_reduced(refusing_command(secret, decide: &taken/2), secret)
+    end
+
+    test "keeps an atom reason as it is", %{secret: secret} do
+      for callback <- [:admit, :decide] do
+        refuse = fn _state, _command -> {:error, :email_already_registered} end
+        command = refusing_command(secret, [{callback, refuse}])
+
+        assert {:error, :email_already_registered} = KeyedApp.dispatch(command)
+
+        assert_received {:middleware, :after_failure, %Pipeline{} = pipeline}
+        assert {:error, :email_already_registered} = pipeline.response
+      end
     end
   end
 end
