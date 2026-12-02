@@ -382,10 +382,6 @@ defmodule Decree.EventStore do
     span(:subscribe_to, meta, fn ->
       {event_store, name} = store(application)
 
-      # The answer of the upcaster protocol's implementations lookup, handed in by a test:
-      # decree's own test build does not consolidate protocols. Not a documented option.
-      {upcaster_impls, opts} = Keyword.pop(opts, :upcaster_impls)
-
       opts = subscription_options(name, start_from, opts)
 
       case stream_uuid do
@@ -393,7 +389,7 @@ defmodule Decree.EventStore do
           event_store.subscribe_to_all_streams(subscription_name, subscriber, opts)
 
         {:query, items} ->
-          with {:ok, query} <- query_types(items, upcaster_impls, subscription_name) do
+          with {:ok, query} <- query_types(items, subscription_name) do
             opts = if query == :all, do: opts, else: Keyword.put(opts, :query, query)
 
             event_store.subscribe_to_all_streams(subscription_name, subscriber, opts)
@@ -407,10 +403,10 @@ defmodule Decree.EventStore do
 
   # The stored types a query source reads, or `:all` when the upcaster protocol is not
   # consolidated.
-  defp query_types(items, upcaster_impls, subscription_name) do
+  defp query_types(items, subscription_name) do
     with {:ok, types} <- item_types(items),
          :ok <- module_name_type_provider() do
-      case upcaster_impls || Decree.Event.Upcaster.__protocol__(:impls) do
+      case Decree.Event.Upcaster.__protocol__(:impls) do
         {:consolidated, impls} ->
           {:ok, Enum.uniq(types ++ upcaster_types(impls))}
 

@@ -6,11 +6,10 @@ defmodule Decree.Event.EventHandlerHandledTypesTest do
   # over, so its catch-up reads only those types. A handler with an open head, or none naming
   # an event, cannot opt in.
   #
-  # The proof the read is filtered is the behaviour only a filtered read has (the design's
-  # section 3.4): a corrupt event of a type the handler does not consume no longer holds it.
-  # decree's test build does not consolidate protocols, so the handler hands the upcaster
-  # lookup's answer to the facade through `subscription_opts: [upcaster_impls: ...]`, the one
-  # seam; without it the subscription is unfiltered, and holds.
+  # The proof the read is filtered is the behaviour only a filtered read has: a corrupt event
+  # of a type the handler does not consume no longer holds it. decree's test build does not
+  # consolidate protocols, so that test loads a consolidated `Decree.Event.Upcaster` through
+  # `Decree.ConsolidatedUpcasters`; without it the subscription is unfiltered, and holds.
 
   import ExUnit.CaptureLog
   import ExUnit.CaptureIO
@@ -88,10 +87,9 @@ defmodule Decree.Event.EventHandlerHandledTypesTest do
 
   describe "a handler subscribed to its handled types" do
     test "reads past a corrupt event of a type it does not handle" do
-      start_supervised!(
-        {Consumer,
-         start_from: :origin, subscription_opts: [upcaster_impls: {:consolidated, [Any]}]}
-      )
+      Decree.ConsolidatedUpcasters.consolidate!()
+
+      start_supervised!({Consumer, start_from: :origin})
 
       assert_receive {:handled, 1}
       assert_receive {:handled, 3}

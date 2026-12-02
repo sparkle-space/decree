@@ -7,9 +7,9 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
   #
   # decree's own test build does not consolidate protocols (`consolidate_protocols:` in
   # `mix.exs`), so `Decree.Event.Upcaster.__protocol__(:impls)` answers `:not_consolidated`
-  # here, and a query source subscribes unfiltered. A test that needs the filtered read hands
-  # the lookup's answer in through `upcaster_impls:`, the one seam; the fallback is tested with
-  # no seam, on the real lookup.
+  # here, and a query source subscribes unfiltered. A test of the filtered read runs under a
+  # consolidated protocol, loaded for it by `Decree.ConsolidatedUpcasters`; the fallback is
+  # tested without it.
 
   import ExUnit.CaptureLog
 
@@ -33,6 +33,16 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
     defstruct [:n]
   end
 
+  # An event with an upcaster: a query source reads its type beside the items' types.
+  defmodule U do
+    @derive Jason.Encoder
+    defstruct [:n]
+  end
+
+  defimpl Decree.Event.Upcaster, for: U do
+    def upcast(event, _metadata), do: event
+  end
+
   defmodule NamingProvider do
     @behaviour Decree.EventStore.TypeProvider
 
@@ -50,10 +60,14 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
   end
 
   describe "a query source" do
+    setup do
+      Decree.ConsolidatedUpcasters.consolidate!()
+    end
+
     test "delivers only its types, on catch-up and live", %{name: name} do
       append([%A{n: 1}, %B{n: 2}, %A{n: 3}])
 
-      subscription = subscribe(name, {:query, [Query.types([A])]}, upcaster_impls: consolidated())
+      subscription = subscribe(name, {:query, [Query.types([A])]})
 
       assert [%A{n: 1}, %A{n: 3}] = receive_data(subscription, 2)
 
@@ -64,12 +78,14 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
     end
 
     test "delivers the source type of every upcaster beside its own", %{name: name} do
-      append([%A{n: 1}, %B{n: 2}, %C{n: 3}])
+      assert {:consolidated, impls} = Decree.Event.Upcaster.__protocol__(:impls)
+      assert U in impls
 
-      subscription =
-        subscribe(name, {:query, [Query.types([A])]}, upcaster_impls: consolidated([B]))
+      append([%A{n: 1}, %U{n: 2}, %C{n: 3}])
 
-      assert [%A{n: 1}, %B{n: 2}] = receive_data(subscription, 2)
+      subscription = subscribe(name, {:query, [Query.types([A])]})
+
+      assert [%A{n: 1}, %U{n: 2}] = receive_data(subscription, 2)
       refute_receive {:events, _events}
     end
 
@@ -77,7 +93,7 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
       append([%A{n: 1}, %B{n: 2}, %C{n: 3}])
 
       items = [[types: [Atom.to_string(A)]], %{types: [Atom.to_string(C)]}]
-      subscription = subscribe(name, {:query, items}, upcaster_impls: consolidated())
+      subscription = subscribe(name, {:query, items})
 
       assert [%A{n: 1}, %C{n: 3}] = receive_data(subscription, 2)
       refute_receive {:events, _events}
@@ -86,11 +102,13 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
     test "with no items delivers nothing", %{name: name} do
       append([%A{n: 1}, %B{n: 2}])
 
-      _subscription = subscribe(name, {:query, []}, upcaster_impls: consolidated())
+      _subscription = subscribe(name, {:query, []})
 
       refute_receive {:events, _events}
     end
+  end
 
+  describe "a query source, when upcasters are not consolidated" do
     test "subscribes unfiltered, and says so once, when upcasters are not consolidated", %{
       name: name
     } do
@@ -142,9 +160,7 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
             :not_a_list
           ] do
         assert {:error, :invalid_query} =
-                 EventStore.subscribe_to(DefaultApp, {:query, items}, name, self(), :origin,
-                   upcaster_impls: consolidated()
-                 ),
+                 EventStore.subscribe_to(DefaultApp, {:query, items}, name, self(), :origin),
                "accepted #{inspect(items)}"
       end
     end
@@ -166,13 +182,16 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
                  {:query, [[types: [Atom.to_string(A)]]]},
                  name,
                  self(),
-                 :origin,
-                 upcaster_impls: consolidated()
+                 :origin
                )
     end
   end
 
   describe "the subscription a query source names" do
+    setup do
+      Decree.ConsolidatedUpcasters.consolidate!()
+    end
+
     test "is the `$all` subscription of that name, at the position it reached", %{name: name} do
       append([%A{n: 1}, %B{n: 2}])
 
@@ -182,7 +201,7 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
 
       append([%A{n: 3}, %B{n: 4}])
 
-      query = subscribe(name, {:query, [Query.types([A])]}, upcaster_impls: consolidated())
+      query = subscribe(name, {:query, [Query.types([A])]})
 
       assert [%A{n: 3}] = receive_data(query, 1)
       refute_receive {:events, _events}
@@ -192,7 +211,7 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
       source = {:query, [Query.types([A])]}
       append([%A{n: 1}])
 
-      subscription = subscribe(name, source, upcaster_impls: consolidated())
+      subscription = subscribe(name, source)
       assert [%A{n: 1}] = receive_data(subscription, 1)
       :ok = EventStore.unsubscribe(DefaultApp, subscription)
 
@@ -202,8 +221,6 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
       assert [%A{n: 1}] = receive_data(subscription, 1)
     end
   end
-
-  defp consolidated(upcasters \\ []), do: {:consolidated, [Any | upcasters]}
 
   defp append(events) do
     :ok =
