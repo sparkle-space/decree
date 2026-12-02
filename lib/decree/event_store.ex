@@ -343,7 +343,8 @@ defmodule Decree.EventStore do
   `:types`, a list of stored type strings, and no other key. Anything else, an item with tags,
   a `key:` or `replay: true` included, and a source that is not a list, is refused with
   `{:error, :invalid_query}`. An empty list is a query that names no type: the subscription
-  delivers nothing and still holds before an event of a type this node does not know.
+  reads only the upcasters' source types below, so with no upcaster it delivers nothing, and
+  it still holds before an event of a type this node does not know.
 
   Beside the items' types, the subscription reads the stored type of every
   `Decree.Event.Upcaster` implementation's struct, read from the consolidated protocol when
