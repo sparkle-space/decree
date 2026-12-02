@@ -318,7 +318,7 @@ defmodule Decree.Decision.Dispatch do
     end
   rescue
     error ->
-      {error, stacktrace} = PersonalFields.reported_exception(decision, error, __STACKTRACE__)
+      {error, stacktrace} = reported_exception(decision, error, __STACKTRACE__)
 
       Logger.error(
         "#{inspect(decision)} raised: " <> RedactedError.format_reduced(error, stacktrace)
@@ -331,6 +331,29 @@ defmodule Decree.Decision.Dispatch do
       Logger.error(fn -> "#{inspect(decision)} left by #{kind}: #{inspect(reduced)}" end)
 
       {{:left, kind, reduced, RedactedError.scrub_stacktrace(__STACKTRACE__)}, nil}
+  end
+
+  # A decision on `evolve/3` folds with its items' keys, which may name an id, and a raise can
+  # carry them in a stack frame's arguments. So its raise is redacted adopted or not, as a rule
+  # route's is in `Decree.Aggregates.Aggregate`. The rest report as
+  # `Decree.PersonalFields.reported_exception/3` says.
+  defp reported_exception(decision, error, stacktrace) do
+    if keyed_fold?(decision) do
+      {RedactedError.redact(error), RedactedError.scrub_stacktrace(stacktrace)}
+    else
+      PersonalFields.reported_exception(decision, error, stacktrace)
+    end
+  end
+
+  # Read off the module, because the rescue has the dispatch from before `ready/1` set its
+  # bounds. `__decision__/0` calls the decision's `index_families/0`, so a switch it cannot answer
+  # redacts.
+  defp keyed_fold?(decision) do
+    Map.get(decision.__decision__(), :evolve_keys?, false)
+  rescue
+    _error -> true
+  catch
+    _kind, _value -> true
   end
 
   # Step 0. A backstop: on a routed dispatch the default middleware has already answered a bad

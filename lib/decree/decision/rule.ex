@@ -58,10 +58,10 @@ defmodule Decree.Decision.Rule do
   several times for one dispatch, so they must have no side effects. They run in the aggregate's
   process and hold up its mailbox, as a rebuild does.
 
-  The build fails on anything a rule does not have: `evolve/2`, `evolve/3`, `decide/2`,
-  `admit/2`, `scope_tags/1`, `initial_state/0`, `command_window_ms/0`, `handle/2`, `create:` and
-  `activation:`. A rule's keys reach `execute/2` in `matched_keys`, never a fold of the rule's
-  own.
+  The build fails on anything a rule does not have: `evolve/2`, `decide/2`, `admit/2`,
+  `scope_tags/1`, `initial_state/0`, `command_window_ms/0`, `handle/2`, `create:` and
+  `activation:`. A public `evolve/3` builds with a warning, and nothing calls it: a rule's keys
+  reach `execute/2` in `matched_keys`, never a fold of the rule's own.
 
   ## What a dispatch does
 
@@ -332,7 +332,6 @@ defmodule Decree.Decision.Rule do
 
   @refused [
     evolve: 2,
-    evolve: 3,
     decide: 2,
     admit: 2,
     scope_tags: 1,
@@ -353,11 +352,19 @@ defmodule Decree.Decision.Rule do
   end
 
   @doc false
-  defmacro __before_compile__(%Macro.Env{module: module}) do
+  defmacro __before_compile__(%Macro.Env{module: module} = env) do
     with [{name, arity} | _] <- Enum.filter(@refused, &Module.defines?(module, &1)) do
       raise ArgumentError,
             "#{inspect(module)} uses Decree.Decision.Rule and defines `#{name}/#{arity}`: a " <>
               "rule reads, and the aggregate decides"
+    end
+
+    if Module.defines?(module, {:evolve, 3}, :def) do
+      IO.warn(
+        "#{inspect(module)} uses Decree.Decision.Rule and defines `evolve/3`: a rule never " <>
+          "folds, and its keys reach the aggregate's `execute/2` in `matched_keys`",
+        Macro.Env.stacktrace(env)
+      )
     end
 
     if Decree.Event.Handler in Module.get_attribute(module, :behaviour, []) do

@@ -46,7 +46,7 @@ defmodule Decree.Decision do
       found: a list of items, `[]` to skip it, or `{:error, reason}`.
     - `c:initial_state/0` is the state a fold starts from.
     - `c:evolve/2` folds one event into the state, or `c:evolve/3` folds it with the keys of
-      the items that matched it. A decision defines exactly one of them: see "Item keys".
+      the items that matched it. A decision defines one of them: see "Item keys".
     - `c:admit/2`, optional, answers `:ok` or `{:error, reason}`.
     - `c:decide/2` answers what to append.
     - `c:command_window_ms/0` says how long a command match counts as this command's. See
@@ -107,8 +107,10 @@ defmodule Decree.Decision do
 
   A key is taken off its item before the read, so the store, the condition, the bounds, the
   index check, the required tags, the digest comparison and telemetry never see it, and it may
-  name an id. `c:followup_query/3` gets the first read's events with no keys, and the items it
-  answers may carry keys.
+  name an id. A raise can still carry one, in its message or in a stack frame's arguments, so a
+  raise from such a decision's dispatch is always reported redacted, whether or not it uses
+  `Decree.PersonalFields.Aggregate` (see "Personal fields"). `c:followup_query/3` gets the
+  first read's events with no keys, and the items it answers may carry keys.
 
   Step 8 folds each new event, after preparing it, with the keys this dispatch's own items
   from both reads give it: an item gives its key to a new event whose type it names and that
@@ -118,10 +120,12 @@ defmodule Decree.Decision do
   dispatch. `Decree.Decision.Assertions` has neither items nor prepared tags, so it folds no
   new event of such a decision (see "A decision on `evolve/3`" there).
 
-  A decision defines exactly one of `evolve/2` and `evolve/3` as a public function. The build
-  fails on both, on neither, and on an `evolve/3` whose keys have a default argument, which
-  defines `evolve/2` as well. A private function of either arity is a helper, and counts for
-  neither. A decision that folds with `c:evolve/2` keeps refusing a keyed item.
+  A decision defines one of `evolve/2` and `evolve/3` as a public function. One that defines
+  both, or an `evolve/3` whose keys have a default argument, which defines `evolve/2` as well,
+  builds with a warning and folds with `evolve/2`. One that defines neither builds with a
+  warning, and its first fold raises `UndefinedFunctionError`. A private function of either
+  arity is a helper, and counts for neither. A decision that folds with `c:evolve/2` keeps
+  refusing a keyed item.
 
   ## What a dispatch does
 
@@ -425,7 +429,9 @@ defmodule Decree.Decision do
   A decision that uses `Decree.PersonalFields.Aggregate` can hold decrypted values whatever it
   lists. So a raise from any of its callbacks, or from preparing, reaches logs, telemetry,
   `after_failure` and the answer as a `Decree.PersonalFields.RedactedError` with a scrubbed
-  stacktrace. A decision that doesn't use it keeps the exception.
+  stacktrace. So does a raise from a decision on `c:evolve/3`, whether or not it uses it,
+  because its items' keys may name an id. Any other decision that doesn't use it keeps the
+  exception.
 
   An `{:error, reason}` from `c:followup_query/3`, `c:admit/2` or `c:decide/2` goes the same
   places, so on such a decision `Decree.PersonalFields.RedactedError.reduce/1` reduces its
@@ -597,7 +603,8 @@ defmodule Decree.Decision do
   @callback initial_state() :: state()
 
   @doc """
-  Folds one event into the state. A decision defines this or `c:evolve/3`, and not both.
+  Folds one event into the state. A decision defines this or `c:evolve/3`. One that defines
+  both folds with this, and builds with a warning.
   """
   @callback evolve(state(), event()) :: state()
 
@@ -636,7 +643,7 @@ defmodule Decree.Decision do
   """
   @callback index_families() :: %{String.t() => :digest | :plain}
 
-  # Neither fold is required by the behaviour: the build requires exactly one of them.
+  # Neither fold is required by the behaviour: the build warns unless there is one of them.
   @optional_callbacks followup_query: 3,
                       evolve: 2,
                       evolve: 3,
@@ -673,7 +680,7 @@ defmodule Decree.Decision do
   end
 
   @doc false
-  defmacro __before_compile__(%Macro.Env{module: module}) do
+  defmacro __before_compile__(%Macro.Env{module: module} = env) do
     behaviours = Module.get_attribute(module, :behaviour, [])
 
     if Module.defines?(module, {:handle, 2}) or Decree.Event.Handler in behaviours do
@@ -689,7 +696,7 @@ defmodule Decree.Decision do
     end
 
     followup_query? = Module.defines?(module, {:followup_query, 3}, :def)
-    evolve_keys? = evolve_keys!(module)
+    evolve_keys? = evolve_keys(env)
 
     quote do
       unquote(__index_families__(module))
@@ -707,9 +714,10 @@ defmodule Decree.Decision do
     end
   end
 
-  # Exactly one public fold. A private function of either arity is a helper and counts for
-  # nothing, and `def evolve(state, event, keys \\ [])` defines both, so it is refused.
-  defp evolve_keys!(module) do
+  # One public fold. A private function of either arity is a helper and counts for nothing.
+  # Both, or `def evolve(state, event, keys \\ [])`, which defines both, warn and fold with
+  # `evolve/2`, so the items still refuse `key:`. Neither warns, and the first fold raises.
+  defp evolve_keys(%Macro.Env{module: module} = env) do
     case {Module.defines?(module, {:evolve, 2}, :def),
           Module.defines?(module, {:evolve, 3}, :def)} do
       {true, false} ->
@@ -719,15 +727,24 @@ defmodule Decree.Decision do
         true
 
       {true, true} ->
-        raise ArgumentError,
-              "#{inspect(module)} uses Decree.Decision and defines both `evolve/2` and " <>
-                "`evolve/3`: a decision folds with one of them (a default argument on " <>
-                "`evolve/3` defines `evolve/2` too)"
+        IO.warn(
+          "#{inspect(module)} uses Decree.Decision and defines both `evolve/2` and " <>
+            "`evolve/3` (a default argument on `evolve/3` defines `evolve/2` too): it folds " <>
+            "with `evolve/2`, so its items may not name `key:`",
+          Macro.Env.stacktrace(env)
+        )
+
+        false
 
       {false, false} ->
-        raise ArgumentError,
-              "#{inspect(module)} uses Decree.Decision and defines neither `evolve/2` nor " <>
-                "`evolve/3`: a decision folds what it reads with one of them"
+        IO.warn(
+          "#{inspect(module)} uses Decree.Decision and defines neither `evolve/2` nor " <>
+            "`evolve/3`: a decision folds what it reads with one of them, so its first fold " <>
+            "will raise",
+          Macro.Env.stacktrace(env)
+        )
+
+        false
     end
   end
 
