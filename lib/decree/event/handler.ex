@@ -796,6 +796,7 @@ defmodule Decree.Event.Handler do
       # Evaluated here, not in the macro: `Decree.Projections.Ecto` passes its options as an
       # attribute of this module.
       @personal_fields_option Keyword.get(unquote(using_opts), :personal_fields)
+      @subscribe_to_option Keyword.get(unquote(using_opts), :subscribe_to)
 
       Decree.Commands.Router.refuse_consistency!(unquote(using_opts))
 
@@ -1028,7 +1029,12 @@ defmodule Decree.Event.Handler do
       # Read before the default handlers below are defined.
       personal_fields = personal_fields!(env, has_batch)
       handle_heads = handle_heads(env.module)
-      handled_types = handled_types(reduced_heads(env.module, has_batch))
+      reduced_heads = reduced_heads(env.module, has_batch)
+      handled_types = handled_types(reduced_heads)
+
+      if Module.get_attribute(env.module, :subscribe_to_option) == :handled_types do
+        refuse_open_handled_types!(env, reduced_heads, handled_types)
+      end
 
       # Generate default handlers
       quote generated: true do
@@ -1197,6 +1203,57 @@ defmodule Decree.Event.Handler do
         {:open, Enum.sort(kinds)}
     end
   end
+
+  # `subscribe_to: :handled_types` on `use`: the heads must close over a type set, and name at
+  # least one event.
+  defp refuse_open_handled_types!(env, reduced_heads, handled_types) do
+    case handled_types do
+      {:open, _kinds} ->
+        line = Enum.min(for {line, {:open, _kind}} <- reduced_heads, do: line)
+
+        raise CompileError,
+          file: env.file,
+          line: line,
+          description:
+            "#{inspect(env.module)} subscribes to its handled types, but its head at line " <>
+              "#{line} is open: it can match an event whose type it does not name, so no " <>
+              "type set can be read from it. Name the event in the head, narrow its " <>
+              "struct-name variable with `in` or `==`, or subscribe to `:all`"
+
+      {:closed, []} ->
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description:
+            "#{inspect(env.module)} subscribes to its handled types, but it names no event " <>
+              "in a head of `handle/2`, so it would read none. Name the events it handles, " <>
+              "or subscribe to `:all`"
+
+      {:closed, _modules} ->
+        :ok
+    end
+  end
+
+  # The source `subscribe_to: :handled_types` names at start, when it was not checked on
+  # `use` (passed to `start_link/1` or set by `init/1`).
+  defp subscribe_to(handler_module, :handled_types) do
+    case handler_module.__handled_types__() do
+      {:closed, [_ | _] = modules} ->
+        {:query, [Decree.Query.types(modules)]}
+
+      {:closed, []} ->
+        raise ArgumentError,
+              "#{inspect(handler_module)} cannot subscribe to its handled types: it names no " <>
+                "event in a head of `handle/2`, so it would read none"
+
+      {:open, kinds} ->
+        raise ArgumentError,
+              "#{inspect(handler_module)} cannot subscribe to its handled types: its heads " <>
+                "are open (#{inspect(kinds)}), so no type set can be read from them"
+    end
+  end
+
+  defp subscribe_to(_handler_module, subscribe_to), do: subscribe_to
 
   # Each head as `{line, {:closed, modules} | {:open, kind} | :no_op}`. A `handle_batch/1`
   # handler takes every event in the batch it is handed: one head, open to every event, at the
@@ -2617,7 +2674,7 @@ defmodule Decree.Event.Handler do
       partition_by: partition_by,
       subscription_name: handler_name,
       subscribe_from: Keyword.get(handler_opts, :start_from, :origin),
-      subscribe_to: Keyword.get(handler_opts, :subscribe_to, :all),
+      subscribe_to: subscribe_to(handler_module, Keyword.get(handler_opts, :subscribe_to, :all)),
       subscription_opts: Keyword.get(handler_opts, :subscription_opts, [])
     )
   end
