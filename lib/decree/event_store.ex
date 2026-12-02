@@ -359,7 +359,7 @@ defmodule Decree.EventStore do
   The store's hold contract stays: the subscription holds before an event of a type this node
   does not know, whether or not its query names it. It does not read an event of a known type
   outside its query, so a corrupt event of such a type does not hold it. See
-  `Decree.Store.subscribe_to_all_streams/3`.
+  `c:Decree.Store.subscribe_to_all_streams/3`.
 
   """
   def subscribe_to(
