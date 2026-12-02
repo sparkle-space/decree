@@ -84,9 +84,11 @@ defmodule Decree.Store.AdvisoryLocks do
   # interval again. It is best effort: a failed NOTIFY is logged and changes nothing
   # else, and a lock lost with its session (a disconnect, a pool down or replaced) is not
   # announced, as there is no session to send it on; standbys then take the lock after
-  # their interval, as before.
+  # their interval, as before. On a clean shutdown the locks still tracked are released
+  # and announced the same way (see the comment above `terminate/2`).
 
-  use GenServer
+  # The shutdown allows `terminate/2` its budget (below) and a margin.
+  use GenServer, shutdown: 10_000
 
   require Logger
 
@@ -138,6 +140,10 @@ defmodule Decree.Store.AdvisoryLocks do
 
   def init(%State{} = state) do
     %State{conn: conn} = state
+
+    # Trapped so that the supervisor's shutdown runs `terminate/2`, which announces the
+    # locks still held (see the comment above `terminate/2`).
+    Process.flag(:trap_exit, true)
 
     {:ok, ref} = MonitoredServer.monitor(conn)
 
@@ -290,6 +296,14 @@ defmodule Decree.Store.AdvisoryLocks do
     {:noreply, state}
   end
 
+  # Exits are trapped only for the shutdown (see `terminate/2`). The supervisor, the one
+  # linked process, is the parent, whose exit `GenServer` handles itself. Any other linked
+  # process ends this one as it did untrapped: a `:normal` exit is ignored, any other
+  # stops it with that reason.
+  def handle_info({:EXIT, _pid, :normal}, %State{} = state), do: {:noreply, state}
+
+  def handle_info({:EXIT, _pid, reason}, %State{} = state), do: {:stop, reason, state}
+
   # The lock pool's connection listener: the connection inside the pool connected
   # or disconnected. Without a tag the message is `{event, pid}`, with one (when
   # the configured `:connection_listeners` carries one) `{event, pid, tag}`.
@@ -304,6 +318,63 @@ defmodule Decree.Store.AdvisoryLocks do
 
   def handle_info({:connected, _conn_pid, _tag}, %State{} = state),
     do: {:noreply, verify_held_locks(state)}
+
+  # Shutdown (sparkle-space/sparklespace#9037). A pod that stops stops its event store as a
+  # whole: the store's supervisor stops its children in reverse start order, so the
+  # subscriptions first and this process after them, and the lock pool, started before
+  # this process, is still up here. A subscription's `:DOWN` reaches this process when it
+  # dies, before the supervisor stops this process, and as exits are trapped the shutdown
+  # arrives as a message behind it, so every `:DOWN` already queued is handled (and its
+  # lock released and announced) first. Whatever is still tracked when `terminate/2` runs
+  # (an owner still alive, or a `:DOWN` that raced the shutdown) is released here as
+  # `release_lock/2` releases it, unlocked on its live session and, when the session held
+  # it, announced, so a standby on another instance takes it at once rather than after
+  # its retry interval. Owners are not told: they are stopping too.
+  #
+  # It is bounded by `@shutdown_budget`, under the child's `shutdown:`: each query takes
+  # what is left of it and does not queue for the connection, which only this process
+  # uses. Once it is spent, or a step fails, the rest is left: those locks end with the
+  # session when the lock pool stops, unannounced, and standbys take them after their
+  # interval. A crash (any other exit reason) releases nothing here.
+  @shutdown_budget 5_000
+
+  def terminate(reason, %State{} = state)
+      when reason in [:normal, :shutdown] or
+             (is_tuple(reason) and tuple_size(reason) == 2 and elem(reason, 0) == :shutdown) do
+    deadline = deadline(@shutdown_budget)
+
+    with {:ok, remaining} <- remaining(deadline),
+         {:ok, pool} <- whereis_pool(state, remaining) do
+      %State{locks: locks, backend_pid: backend_pid} = state
+
+      locks
+      |> Map.values()
+      |> Enum.filter(fn %Lock{pool: lock_pool, backend_pid: lock_backend_pid} ->
+        lock_pool == pool and lock_backend_pid == backend_pid
+      end)
+      |> Enum.reduce_while(:ok, fn %Lock{key: key}, :ok ->
+        release_on_shutdown(pool, key, deadline, state)
+      end)
+    end
+
+    :ok
+  end
+
+  def terminate(_reason, %State{}), do: :ok
+
+  defp release_on_shutdown(pool, key, deadline, %State{} = state) do
+    with {:ok, remaining} <- remaining(deadline),
+         {:ok, unlocked?} <- release_key(pool, key, state, timeout: remaining, queue: false) do
+      with true <- unlocked?,
+           {:ok, remaining} <- remaining(deadline) do
+        notify_released(pool, key, state, timeout: remaining, queue: false)
+      end
+
+      {:cont, :ok}
+    else
+      _expired_or_failed -> {:halt, :ok}
+    end
+  end
 
   # Every blocking step uses what is left of the caller's `timeout`; once nothing
   # is left the caller has stopped waiting, and no lock is taken for it.
@@ -584,10 +655,8 @@ defmodule Decree.Store.AdvisoryLocks do
 
   # As `unlock_key/3`, answering `{:ok, true}` when the session held the key and unlocked
   # it, `{:ok, false}` when it did not hold it.
-  defp release_key(pool, key, %State{} = state) do
-    %State{query_timeout: query_timeout, schema: schema} = state
-
-    Storage.Lock.release(pool, key, schema: schema, timeout: query_timeout)
+  defp release_key(pool, key, %State{} = state, opts \\ []) do
+    Storage.Lock.release(pool, key, query_opts(state, opts))
   catch
     :exit, reason -> {:error, reason}
   end
@@ -595,15 +664,18 @@ defmodule Decree.Store.AdvisoryLocks do
   # Tell standbys the key is free, on the session that just unlocked it, so the notify
   # can only reach them after the unlock. Best effort: the unlock stands whatever this
   # answers, and a standby that misses it takes the lock after its retry interval.
-  defp notify_released(pool, key, %State{} = state) do
-    %State{query_timeout: query_timeout, schema: schema} = state
-
-    case Storage.Lock.notify_released(pool, key, schema: schema, timeout: query_timeout) do
+  defp notify_released(pool, key, %State{} = state, opts \\ []) do
+    case Storage.Lock.notify_released(pool, key, query_opts(state, opts)) do
       :ok -> :ok
       {:error, error} -> notify_failed(error)
     end
   catch
     :exit, reason -> notify_failed(reason)
+  end
+
+  # The schema and the query timeout, which `opts` may override (and add to).
+  defp query_opts(%State{query_timeout: query_timeout, schema: schema}, opts) do
+    Keyword.merge([schema: schema, timeout: query_timeout], opts)
   end
 
   defp notify_failed(reason) do
