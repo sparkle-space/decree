@@ -141,6 +141,19 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryTest do
   end
 
   describe "the query option" do
+    test "reads a type it lists twice once", %{
+      conn: conn,
+      schema: schema,
+      subscription_name: name
+    } do
+      plant(conn, schema, [{@consumed, :ok}, {@unconsumed, :ok}])
+
+      subscription = subscribe(name, query: [@consumed, @consumed])
+
+      assert receive_and_ack(subscription, 1) == [1]
+      refute_receive {:events, _events}, 200
+    end
+
     test "is refused on a stream subscription", %{subscription_name: name} do
       assert {:error, :invalid_query} =
                TestEventStore.subscribe_to_stream(UUID.uuid4(), name, self(), query: [@consumed])
