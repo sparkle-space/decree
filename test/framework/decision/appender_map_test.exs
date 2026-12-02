@@ -45,6 +45,17 @@ defmodule Decree.Decision.AppenderMapTest do
     use Decree.DecisionFixtures.Scripting
   end
 
+  # A create folding with `evolve/3`, whose items may carry keys.
+  defmodule KeyedCreateDecision do
+    use Decree.Decision, create: [types: ["Elixir.Decree.Decision.AppenderMapTest.EmailClaimed"]]
+
+    def command_window_ms, do: 1
+    def query(_command, _tag_context), do: []
+    def initial_state, do: nil
+    def evolve(state, _event, _matched_keys), do: state
+    def decide(_state, _command), do: nil
+  end
+
   defmodule ClaimCommand do
   end
 
@@ -446,6 +457,35 @@ defmodule Decree.Decision.AppenderMapTest do
       item = [types: [@no_exports, @claimed], tags: ["correlation:c"]]
 
       assert AppenderMap.check([{{:decision, TwoFactsDecision}, [item]}], appenders, []) == []
+    end
+
+    test "a keyed `{:decision, _}` item changes nothing it answers" do
+      # The keys of a decision on `evolve/3` (sparkle-space/sparklespace#9631): the fact item a
+      # dispatch prepends carries none, the decision's own items may.
+      fact = item(@claimed, ["claim:id"])
+      query_items = [item(), item(@claimed, ["email:d", "phone:1"]), item(@no_exports, ["x:1"])]
+
+      keyed =
+        query_items
+        |> Enum.with_index()
+        |> Enum.map(fn
+          {item, 0} -> item |> Map.new() |> Map.put(:key, nil)
+          {item, index} -> item ++ [key: {:item, index}]
+        end)
+
+      appenders = %{
+        EmailClaimed => [{ClaimCommand, KeyedCreateDecision}, {ImportCommand, UserAggregate}]
+      }
+
+      for decision <- [KeyedCreateDecision, ClaimDecision],
+          {items, keyed_items} <- [{[fact | query_items], [fact | keyed]}, {query_items, keyed}] do
+        unkeyed_answer = AppenderMap.check([{{:decision, decision}, items}], appenders)
+
+        assert [_problem | _problems] = unkeyed_answer
+
+        assert AppenderMap.check([{{:decision, decision}, keyed_items}], appenders) ==
+                 unkeyed_answer
+      end
     end
 
     test "comes ahead of the rule's type problems" do

@@ -74,6 +74,16 @@ defmodule Decree.Decision.RuleUseTest do
       end
     end
 
+    test "nothing of `evolve/3`, and warns of it: a rule never folds" do
+      {rule, stderr} =
+        with_io(:stderr, fn ->
+          compile("", "def evolve(state, _event, _matched_keys), do: state")
+        end)
+
+      assert stderr =~ "uses Decree.Decision.Rule and defines `evolve/3`"
+      assert rule.evolve(:state, :event, [:key]) == :state
+    end
+
     test "being an event handler" do
       assert_raise ArgumentError, ~r/declares Decree.Event.Handler/, fn ->
         compile("", "@behaviour Decree.Event.Handler")

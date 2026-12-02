@@ -72,9 +72,11 @@ defmodule Decree.Query do
 
   ## Rule and decision options
 
-  `key/2` adds a rule's `key:`, and `replay/1` a decision's `replay: true`. The builder passes
+  `key/2` adds the `key:` of a rule or of a decision that folds with
+  `c:Decree.Decision.evolve/3`, and `replay/1` a decision's `replay: true`. The builder passes
   both through and checks neither against the route: a rule refuses a `replay: true` item, and a
-  decision a keyed one, with `{:error, :invalid_query}`, as for the item by hand.
+  decision that folds with `c:Decree.Decision.evolve/2` a keyed one, with
+  `{:error, :invalid_query}`, as for the item by hand.
 
   ## What the builder refuses
 
@@ -192,8 +194,10 @@ defmodule Decree.Query do
   end
 
   @doc """
-  Adds a `Decree.Decision.Rule`'s `key:` to `item`, any term, `nil` included. A decision
-  refuses a keyed item.
+  Adds a `key:` to `item`, any term, `nil` included: a `Decree.Decision.Rule`'s, or that of a
+  decision that folds with `c:Decree.Decision.evolve/3` (see "Item keys" in
+  `Decree.Decision`). A decision that folds with `c:Decree.Decision.evolve/2` refuses a keyed
+  item.
 
   Raises an `ArgumentError` for an item that already has a key.
   """

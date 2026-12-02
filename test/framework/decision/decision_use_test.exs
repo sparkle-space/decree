@@ -3,8 +3,12 @@ defmodule Decree.Decision.UseTest do
 
   import Decree.BuildFixture, only: [build: 2]
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
 
-  alias Decree.DecisionFixtures.{ClaimDecision, TightDecision}
+  alias Decree.Aggregates.ExecutionContext
+  alias Decree.Decision.{Assertions, Dispatch}
+  alias Decree.DecisionFixtures.{App, Claim, ClaimDecision, TightDecision}
+  alias Decree.UUID
 
   # A decision the build takes, but for what a test adds.
   defp compile(opts, body \\ "") do
@@ -220,6 +224,231 @@ defmodule Decree.Decision.UseTest do
     end
   end
 
+  describe "the fold" do
+    # A decision the build takes but for its fold, which `evolve` defines.
+    defp folding(evolve, query \\ "def query(_command, _context), do: []") do
+      name = "Decree.Decision.UseTest.Folding#{System.unique_integer([:positive])}"
+
+      Code.eval_string("""
+      defmodule #{name} do
+        use Decree.Decision, create: false
+
+        def command_window_ms, do: 1
+        #{query}
+        def initial_state, do: nil
+        def decide(_state, _command), do: nil
+
+        #{evolve}
+      end
+      """)
+
+      Module.concat([name])
+    end
+
+    test "is `evolve/2` or `evolve/3`, and `__decision__/0` says which" do
+      assert %{evolve_keys?: false} =
+               folding("def evolve(state, _event), do: state").__decision__()
+
+      decision = folding("def evolve(state, _event, _matched_keys), do: state")
+
+      assert %{evolve_keys?: true} = decision.__decision__()
+      assert decision.evolve(:state, :event, [:key]) == :state
+    end
+
+    # A fold the build warns of, built where its warning is captured: `{decision, stderr}`.
+    defp folding_warned(evolve, query \\ "def query(_command, _context), do: []") do
+      with_io(:stderr, fn -> folding(evolve, query) end)
+    end
+
+    @keyed_query ~S|def query(_command, _context), do: [[types: ["Elixir.T"], tags: ["t:1"], key: :k]]|
+
+    # A keyed item, sent through the dispatch with no store: the parse refuses it before any read.
+    defp keyed_dispatch(decision) do
+      claim_id = UUID.uuid4()
+      command = %Claim{command_id: UUID.uuid4(), claim_id: claim_id, scope: "s"}
+
+      context = %ExecutionContext{
+        command: command,
+        identity: :claim_id,
+        aggregate_identity: claim_id,
+        metadata: %{}
+      }
+
+      Dispatch.execute(App, decision, "fold-" <> claim_id, "fold-", context)
+    end
+
+    test "warns with both, folds with `evolve/2`, and refuses a keyed item" do
+      {decision, stderr} =
+        folding_warned(
+          """
+          def evolve(state, _event), do: state
+          def evolve(state, _event, _matched_keys), do: state
+          """,
+          @keyed_query
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert stderr =~ "folds with `evolve/2`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    test "warns with neither, and folds with `evolve/2`, which is not there" do
+      {decision, stderr} = folding_warned("")
+
+      assert stderr =~ "defines neither `evolve/2` nor `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      refute function_exported?(decision, :evolve, 2)
+    end
+
+    test "warns of an `evolve/3` whose keys have a default, which defines both" do
+      {decision, stderr} =
+        folding_warned(
+          "def evolve(state, _event, _matched_keys \\\\ []), do: state",
+          @keyed_query
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    # Elixir warns of a private function named as a callback, which is its own say, not the build
+    # check's: the module still builds.
+    test "counts a public function only, so a private helper of the other arity builds" do
+      capture_io(:stderr, fn ->
+        assert %{evolve_keys?: false} =
+                 folding("""
+                 def evolve(state, event), do: evolve(state, event, [])
+                 defp evolve(state, _event, _keys), do: state
+                 """).__decision__()
+
+        assert %{evolve_keys?: true} =
+                 folding("""
+                 def evolve(state, event, _matched_keys), do: evolve(state, event)
+                 defp evolve(state, _event), do: state
+                 """).__decision__()
+      end)
+
+      {decision, stderr} = folding_warned("defp evolve(state, _event), do: state")
+
+      assert stderr =~ "defines neither `evolve/2` nor `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+    end
+
+    test "warns under the compiler too, where the module is not loaded yet" do
+      name = "Decree.Decision.UseTest.CompiledFold#{System.unique_integer([:positive])}"
+
+      source = """
+      defmodule #{name} do
+        use Decree.Decision, create: false
+
+        def command_window_ms, do: 1
+        def query(_command, _context), do: []
+        def initial_state, do: nil
+        def evolve(state, _event), do: state
+        def evolve(state, _event, _matched_keys), do: state
+        def decide(_state, _command), do: nil
+      end
+      """
+
+      capture_io(:stderr, fn ->
+        assert {_dir, {:ok, _modules, %{compile_warnings: warnings}}} = build(name, source)
+
+        assert Enum.any?(warnings, &(&1.message =~ "defines both `evolve/2` and `evolve/3`"))
+      end)
+    end
+
+    # A fold a `use` after `use Decree.Decision` defines in its own `@before_compile`, which runs
+    # after decree's: `{decision, stderr}`. `written` is what the module body defines itself.
+    defp injecting_fold(injected, written) do
+      name = "Decree.Decision.UseTest.Injected#{System.unique_integer([:positive])}"
+
+      with_io(:stderr, fn ->
+        Code.eval_string("""
+        defmodule #{name}.Fold do
+          defmacro __using__(_opts) do
+            quote do
+              @before_compile #{name}.Fold
+            end
+          end
+
+          defmacro __before_compile__(_env) do
+            quote do
+              #{injected}
+            end
+          end
+        end
+
+        defmodule #{name} do
+          use Decree.Decision, create: false
+          use #{name}.Fold
+
+          def command_window_ms, do: 1
+          #{@keyed_query}
+          def initial_state, do: []
+          def decide(state, _command), do: {:error, {:folded, state}}
+          #{written}
+        end
+        """)
+
+        Module.concat([name])
+      end)
+    end
+
+    defp claim do
+      %Claim{command_id: UUID.uuid4(), claim_id: UUID.uuid4(), scope: "s"}
+    end
+
+    test "is read off the final module: a later hook's lone `evolve/3` keys the items" do
+      {decision, stderr} =
+        injecting_fold("def evolve(state, _event, keys), do: state ++ keys", "")
+
+      refute stderr =~ "evolve"
+      assert %{evolve_keys?: true} = decision.__decision__()
+
+      assert {:error, {:folded, [:k]}} =
+               Assertions.decision_result(decision, [{:event, [:k]}], claim())
+
+      capture_log(fn -> refute keyed_dispatch(decision) == {:error, :invalid_query} end)
+    end
+
+    test "is read off the final module: a later hook's `evolve/3` beside `evolve/2` warns" do
+      {decision, stderr} =
+        injecting_fold(
+          "def evolve(state, _event, keys), do: state ++ keys",
+          "def evolve(state, event), do: state ++ [event]"
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+
+      assert {:error, {:folded, [:event]}} =
+               Assertions.decision_result(decision, [:event], claim())
+
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    test "is read off the final module: a later hook's lone `evolve/2` folds with no warning" do
+      {decision, stderr} = injecting_fold("def evolve(state, event), do: state ++ [event]", "")
+
+      refute stderr =~ "evolve"
+      assert %{evolve_keys?: false} = decision.__decision__()
+
+      assert {:error, {:folded, [:event]}} =
+               Assertions.decision_result(decision, [:event], claim())
+
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    test "is either callback, each optional" do
+      optional = Decree.Decision.behaviour_info(:optional_callbacks)
+
+      assert {:evolve, 2} in optional
+      assert {:evolve, 3} in optional
+    end
+  end
+
   describe "optional callbacks" do
     test "`admit/2` defaults to `:ok` and can be overridden" do
       assert compile("").admit(:state, :command) == :ok
@@ -408,6 +637,7 @@ defmodule Decree.Decision.UseTest do
                command_window_ms: 0,
                decide: 2,
                evolve: 2,
+               evolve: 3,
                followup_query: 3,
                index_families: 0,
                initial_state: 0,
