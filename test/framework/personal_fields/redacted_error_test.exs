@@ -3,6 +3,193 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
 
   alias Decree.PersonalFields.RedactedError
 
+  # Every value a database error can carry, each distinct, so a leak names its field.
+  @sentinels %{
+    message: "alice@example.com",
+    detail: "Key (email)=(secret-value) already exists.",
+    table: "secret_table_users",
+    column: "secret_column_email",
+    constraint: "secret_constraint_users_email_index",
+    hint: "secret-hint-bob@example.com",
+    query: "SELECT secret_query FROM users WHERE email = 'carol@example.com'",
+    error_message: "secret-error-message-dave@example.com"
+  }
+
+  defp postgrex_error(code, severity \\ "ERROR") do
+    error =
+      Postgrex.Error.exception(
+        postgres: %{
+          code: code,
+          severity: severity,
+          message: @sentinels.message,
+          detail: @sentinels.detail,
+          table: @sentinels.table,
+          column: @sentinels.column,
+          constraint: @sentinels.constraint,
+          hint: @sentinels.hint
+        },
+        connection_id: 4242
+      )
+
+    %{error | query: @sentinels.query}
+  end
+
+  defp stacktrace do
+    [{Decree.Fixture, :fail, [@sentinels.message], [file: ~c"lib/fixture.ex", line: 7]}]
+  end
+
+  # The redacted error is exactly `expected`, so no other field can carry a value, and no
+  # sentinel reaches its inspected form, its message or its log banner.
+  defp assert_redacted(error, expected) do
+    redacted = RedactedError.redact(error)
+
+    assert Map.from_struct(redacted) == Map.put(expected, :__exception__, true)
+
+    shown = [
+      inspect(redacted, limit: :infinity, printable_limit: :infinity),
+      Exception.message(redacted),
+      RedactedError.format_reduced(redacted, stacktrace())
+    ]
+
+    for text <- shown, sentinel <- Map.values(@sentinels) do
+      refute text =~ sentinel
+    end
+
+    for text <- shown, do: refute(text =~ "4242")
+
+    redacted
+  end
+
+  describe "redact/1 of a database error" do
+    test "keeps an admin shutdown's SQLSTATE, as unavailable" do
+      redacted =
+        assert_redacted(postgrex_error("57P01", "FATAL"), %{
+          type: Postgrex.Error,
+          pg_code: "57P01",
+          class: :unavailable
+        })
+
+      assert Exception.message(redacted) ==
+               "Postgrex.Error (57P01) raised with a decrypted personal field in hand, " <>
+                 "details redacted"
+    end
+
+    test "keeps a unique violation's SQLSTATE, as rejected" do
+      assert_redacted(postgrex_error("23505"), %{
+        type: Postgrex.Error,
+        pg_code: "23505",
+        class: :rejected
+      })
+    end
+
+    test "keeps a deadlock's SQLSTATE, as retryable" do
+      assert_redacted(postgrex_error("40P01"), %{
+        type: Postgrex.Error,
+        pg_code: "40P01",
+        class: :retryable
+      })
+    end
+
+    test "classifies a code that overrides its class as Decree.Store.AppendError does" do
+      assert_redacted(postgrex_error("25006"), %{
+        type: Postgrex.Error,
+        pg_code: "25006",
+        class: :unavailable
+      })
+
+      assert_redacted(postgrex_error("40002"), %{
+        type: Postgrex.Error,
+        pg_code: "40002",
+        class: :rejected
+      })
+    end
+
+    test "answers a mid-query disconnect, which has no SQLSTATE, as unavailable" do
+      error = %Postgrex.Error{
+        postgres: nil,
+        message: @sentinels.error_message,
+        connection_id: 4242,
+        query: @sentinels.query
+      }
+
+      redacted =
+        assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :unavailable})
+
+      assert Exception.message(redacted) ==
+               "Postgrex.Error raised with a decrypted personal field in hand, details redacted"
+    end
+
+    test "answers a connection error as unavailable" do
+      error = %DBConnection.ConnectionError{message: @sentinels.error_message}
+
+      assert_redacted(error, %{
+        type: DBConnection.ConnectionError,
+        pg_code: nil,
+        class: :unavailable
+      })
+    end
+
+    test "keeps no code that is not a SQLSTATE, and never its name" do
+      error = %Postgrex.Error{
+        postgres: %{pg_code: @sentinels.message, code: String.to_atom(@sentinels.message)},
+        message: @sentinels.error_message
+      }
+
+      assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :rejected})
+    end
+
+    for {name, postgres} <- [
+          {"a list", [1]},
+          {"an integer", 57},
+          {"an empty map", %{}},
+          {"a map without pg_code", %{code: :admin_shutdown, message: "alice@example.com"}},
+          {"an integer code", %{pg_code: 57}},
+          {"a lowercase code", %{pg_code: "57p01"}},
+          {"a six-character code", %{pg_code: "57P011"}},
+          {"a four-character code", %{pg_code: "57P0"}},
+          {"a code ending in a newline", %{pg_code: "57P01\n"}},
+          {"a code holding a newline", %{pg_code: "57P0\n"}},
+          {"five non-ASCII characters", %{pg_code: "ÄÖÜÉÈ"}},
+          {"a charlist code", %{pg_code: ~c"57P01"}}
+        ] do
+      test "answers #{name} under `postgres` as rejected, without raising" do
+        error = %Postgrex.Error{postgres: unquote(Macro.escape(postgres)), message: "x"}
+
+        assert_redacted(error, %{type: Postgrex.Error, pg_code: nil, class: :rejected})
+      end
+    end
+
+    test "looks at the raised exception only, never inside it" do
+      error = %MatchError{term: postgrex_error("57P01")}
+
+      assert_redacted(error, %{type: MatchError, pg_code: nil, class: nil})
+    end
+  end
+
+  describe "redact/1 of any other exception" do
+    test "keeps its type only" do
+      assert_redacted(%ArgumentError{message: @sentinels.message}, %{
+        type: ArgumentError,
+        pg_code: nil,
+        class: nil
+      })
+    end
+  end
+
+  describe "redact/1 of a redacted error" do
+    for {name, error} <- [
+          {"a database error", quote(do: postgrex_error("57P01"))},
+          {"a disconnect", quote(do: %Postgrex.Error{postgres: nil, message: "x"})},
+          {"any other exception", quote(do: %MatchError{term: "alice@example.com"})}
+        ] do
+      test "answers it unchanged (#{name})" do
+        redacted = RedactedError.redact(unquote(error))
+
+        assert RedactedError.redact(redacted) == redacted
+      end
+    end
+  end
+
   describe "reduce/1" do
     test "keeps an atom" do
       assert RedactedError.reduce(:email_taken) == :email_taken
@@ -10,6 +197,11 @@ defmodule Decree.PersonalFields.RedactedErrorTest do
 
     test "answers an exception's type" do
       assert RedactedError.reduce(%ArgumentError{message: "x"}) == ArgumentError
+    end
+
+    test "answers a redacted error's type, not its code" do
+      assert RedactedError.reduce(RedactedError.redact(postgrex_error("57P01"))) ==
+               RedactedError
     end
 
     test "answers :redacted for an exception map whose struct is not an atom" do

@@ -886,6 +886,10 @@ defmodule Decree.PersonalFields.Fixtures.LeakyFailures do
     raise UniqueViolation, detail: "Key (email)=(#{email}) already exists."
   end
 
+  # A real `Postgrex.Error`, each of its fields carrying the value.
+  def fail("admin_shutdown", email), do: raise(postgrex_error("57P01", "FATAL", email))
+  def fail("unique_violation", email), do: raise(postgrex_error("23505", "ERROR", email))
+
   def fail("error", email), do: {:error, {:bad, email}}
   def fail("invalid", email), do: {:weird, email}
   def fail("exit", email), do: exit({:gave_up, email})
@@ -896,6 +900,25 @@ defmodule Decree.PersonalFields.Fixtures.LeakyFailures do
   def fail("reply", email), do: throw({:reply, :ok, email})
 
   defp helper(:never), do: :ok
+
+  defp postgrex_error(code, severity, email) do
+    error =
+      Postgrex.Error.exception(
+        postgres: %{
+          code: code,
+          severity: severity,
+          message: "pg_message_of_" <> email,
+          detail: "Key (email)=(#{email}) already exists.",
+          table: "pg_table_of_" <> email,
+          column: "pg_column_of_" <> email,
+          constraint: "pg_constraint_of_" <> email,
+          hint: "pg_hint_of_" <> email
+        },
+        connection_id: 4242
+      )
+
+    %{error | query: "pg_query_of_" <> email}
+  end
 end
 
 defmodule Decree.PersonalFields.Fixtures.RetryingErrors do
