@@ -1,0 +1,148 @@
+defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
+  use Decree.Store.StorageCase
+
+  # A query subscription's catch-up read returns the position it scanned to, its bound, with
+  # its rows (sparkle-space/sparklespace#9636). The subscription records the bound as one
+  # filtered event, as it records an event its selector filters out, so its checkpoint still
+  # means "every event at or below is handled, or not mine", however sparse its types are.
+
+  import Decree.Store.SubscriptionHelpers, only: [wait_for_lock_pool: 1]
+
+  alias Decree.Store.{
+    EventData,
+    EventFactory,
+    NewReleaseEvent,
+    RecordedEvent,
+    Storage,
+    UUID,
+    Wait
+  }
+
+  alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm, SubscriptionState}
+
+  @consumed "Elixir.Decree.Store.EventFactory.Event"
+  @unconsumed "Elixir.Decree.Store.NewReleaseEvent"
+
+  setup do
+    wait_for_lock_pool(TestEventStore)
+
+    [subscription_name: UUID.uuid4()]
+  end
+
+  describe "the bound of a query subscription's catch-up read" do
+    # The design's section 4.4: a handler gating on this subscription's `last_seen`, and the
+    # lag metric, read the checkpoint. Without the bound it stops at the last consumed event.
+    test "moves the checkpoint past the events it does not consume, to the head", %{
+      conn: conn,
+      subscription_name: name
+    } do
+      :ok =
+        TestEventStore.append_to_stream(UUID.uuid4(), 0, [
+          known_event(1),
+          unconsumed_event(2),
+          unconsumed_event(3),
+          unconsumed_event(4),
+          unconsumed_event(5)
+        ])
+
+      subscription = subscribe(name, query: [@consumed])
+
+      assert_receive {:events, [%RecordedEvent{event_number: 1}]}, 5_000
+      :ok = Subscription.ack(subscription, 1, self())
+
+      Wait.until(5_000, fn -> assert %Storage.Subscription{last_seen: 5} = row(conn, name) end)
+      refute_receive {:events, _events}, 200
+    end
+
+    test "is persisted by a read that finds no event of its types", %{
+      conn: conn,
+      subscription_name: name
+    } do
+      :ok =
+        TestEventStore.append_to_stream(
+          UUID.uuid4(),
+          0,
+          Enum.map(1..5, &unconsumed_event/1)
+        )
+
+      _subscription = subscribe(name, query: [@consumed])
+
+      Wait.until(5_000, fn -> assert %Storage.Subscription{last_seen: 5} = row(conn, name) end)
+      refute_receive {:events, _events}, 200
+    end
+
+    # The design's sections 4.2 and 4.3: while catching up, the publisher's batches raise
+    # `last_received`, and a read that finds no event of its types would leave `last_sent`
+    # below it and ask to catch up again, forever. The bound raises both, so after one more
+    # read the subscription is subscribed.
+    test "ends a catch-up while batches raise the last event received", %{
+      conn: conn,
+      schema: schema,
+      serializer: serializer,
+      subscription_name: name
+    } do
+      :ok =
+        TestEventStore.append_to_stream(
+          UUID.uuid4(),
+          0,
+          Enum.map(1..5, &unconsumed_event/1)
+        )
+
+      {:ok, batch} = TestEventStore.read_all_streams_forward(0, 5)
+
+      fsm =
+        "$all"
+        |> SubscriptionFsm.new(name,
+          conn: conn,
+          event_store: TestEventStore,
+          schema: schema,
+          serializer: serializer,
+          buffer_size: 10,
+          query: [@consumed]
+        )
+        |> SubscriptionFsm.connect_subscriber(self(), [])
+        |> SubscriptionFsm.subscribe()
+        |> SubscriptionFsm.notify_events(batch)
+
+      assert %SubscriptionFsm{state: :request_catch_up, data: %{last_received: 5}} = fsm
+
+      fsm = catch_up(fsm, 3)
+
+      assert %SubscriptionFsm{state: :subscribed, data: %SubscriptionState{} = data} = fsm
+      assert {data.last_sent, data.last_received, data.last_ack} == {5, 5, 5}
+      assert %Storage.Subscription{last_seen: 5} = row(conn, name)
+      refute_received {:events, _events}
+    end
+  end
+
+  defp catch_up(%SubscriptionFsm{state: :subscribed} = fsm, _reads), do: fsm
+  defp catch_up(%SubscriptionFsm{} = fsm, 0), do: fsm
+
+  defp catch_up(%SubscriptionFsm{} = fsm, reads),
+    do: fsm |> SubscriptionFsm.catch_up() |> catch_up(reads - 1)
+
+  defp subscribe(name, opts) do
+    {:ok, subscription} =
+      TestEventStore.subscribe_to_all_streams(
+        name,
+        self(),
+        Keyword.merge([buffer_size: 10], opts)
+      )
+
+    assert_receive {:subscribed, ^subscription}
+
+    subscription
+  end
+
+  defp known_event(number), do: EventFactory.create_event(nil, number)
+
+  defp unconsumed_event(number) do
+    %EventData{event_type: @unconsumed, data: %NewReleaseEvent{event: number}, metadata: %{}}
+  end
+
+  defp row(conn, name) do
+    {:ok, row} = Storage.Subscription.subscription(conn, "$all", name, schema: "public")
+
+    row
+  end
+end
