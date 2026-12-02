@@ -111,7 +111,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
       assert two_statement_rows(conn, schema, stale_catalog, [@consumed], 0) ==
                {[1, 3], nil}
 
-      assert {:ok, [%RecordedEvent{event_number: 1}], {2, @new_type, :unknown_type}} =
+      # It holds at 2, and its bound stops below it.
+      assert {:ok, [%RecordedEvent{event_number: 1}], {2, @new_type, :unknown_type}, 1} =
                read(conn, schema, [@consumed], 0, 10)
     end
 
@@ -177,10 +178,11 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
           known_event(4)
         ])
 
-      assert {:ok, [%RecordedEvent{event_number: 1}, %RecordedEvent{event_number: 2}], nil} =
+      assert {:ok, [%RecordedEvent{event_number: 1}, %RecordedEvent{event_number: 2}], nil, 2} =
                read(conn, schema, [@consumed], 0, 2)
 
-      assert {:ok, [], {3, @new_type, :unknown_type}} = read(conn, schema, [@consumed], 2, 2)
+      assert {:ok, [], {3, @new_type, :unknown_type}, 2} =
+               read(conn, schema, [@consumed], 2, 2)
     end
 
     test "holds at the first unknown type, with the rows below it", %{
@@ -196,7 +198,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
         ])
 
       assert {:ok, [%RecordedEvent{event_number: 1}, %RecordedEvent{event_number: 2}],
-              {3, @new_type, :unknown_type}} = read(conn, schema, [@consumed], 0, 10)
+              {3, @new_type, :unknown_type}, 2} = read(conn, schema, [@consumed], 0, 10)
     end
 
     # An `event_types` row whose `$all` row is gone (an old pod's hard delete, or a raw
@@ -219,7 +221,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
         [@new_type]
       )
 
-      assert {:ok, [%RecordedEvent{event_number: 2}], nil} =
+      assert {:ok, [%RecordedEvent{event_number: 2}], nil, 2} =
                read(conn, schema, [@consumed], 0, 10)
     end
   end

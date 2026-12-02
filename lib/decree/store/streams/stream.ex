@@ -122,8 +122,9 @@ defmodule Decree.Store.Streams.Stream do
 
   # The catch-up read of a `$all` subscription with `query:` (sparkle-space/sparklespace#9636):
   # the events of the stored `types` after `after_position`, at most `count`, read in one
-  # statement. Answers `{:ok, events, pending}` as `read_stream_forward_known/5` does,
-  # deserialized up to the first event it must hold before.
+  # statement. Answers `{:ok, events, pending, bound}`, the events and pending as
+  # `read_stream_forward_known/5` answers them, deserialized up to the first event it must
+  # hold before.
   #
   # The statement also answers the first position of each stored type outside `types`. The
   # first of those whose type the serializer does not know is a hold point `p`, though the
@@ -133,17 +134,29 @@ defmodule Decree.Store.Streams.Stream do
   # and the read holds at `p`. When `count` cuts the rows first, nothing is held yet, and the
   # next read finds `p` again. A hold the rows raise themselves comes first, as it is below
   # `p`.
+  #
+  # It also answers `bound`, the position the read scanned to: `p - 1` when it holds at
+  # `p`; else the last row's position when `count` cut the rows; else `$all`'s head, read in
+  # the same snapshot. Every event above `after_position` and at or below `bound` is a row
+  # or of a type the subscription does not consume (sparkle-space/sparklespace#9636).
   def read_query_forward_known(conn, types, after_position, count, opts) do
     {serializer, opts} = Keyword.pop(opts, :serializer)
 
-    with {:ok, _head, recorded_events, outside} <-
+    with {:ok, head, recorded_events, outside} <-
            Storage.read_query_subscription(conn, types, after_position, count, opts) do
       {recorded_events, catalog_hold} =
         cut_at_unknown_type(recorded_events, outside, count, serializer)
 
       {events, pending} = RecordedEvent.deserialize_until_hold(recorded_events, serializer)
 
-      {:ok, events, pending || catalog_hold}
+      bound =
+        case catalog_hold do
+          {position, _type, _cause} -> position - 1
+          nil when length(recorded_events) == count -> List.last(recorded_events).event_number
+          nil -> head
+        end
+
+      {:ok, events, pending || catalog_hold, bound}
     end
   end
 

@@ -913,9 +913,10 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
 
     case read_query_forward(data) do
-      {:ok, events, pending} ->
+      {:ok, events, pending, bound} ->
         %SubscriptionState{data | catch_up_failures: 0}
-        |> caught_up(events, pending, last_sent, last_received)
+        |> track_bound(bound)
+        |> caught_up_query(events, pending, last_sent, last_received)
 
       {:error, reason} ->
         hold_catch_up(data, reason)
@@ -1018,6 +1019,39 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
       next_state(:catching_up, data)
     end
   end
+
+  # A query subscription's catch-up read (sparkle-space/sparklespace#9636). A read that found
+  # no event of its types sends nothing, so nothing calls `notify_subscribers/1`, which ends
+  # in the checkpoint: it checkpoints the bound itself. Every other read is a catch-up read
+  # like any other.
+  defp caught_up_query(%SubscriptionState{} = data, [], nil, last_sent, last_received) do
+    data
+    |> checkpoint_acknowledged()
+    |> caught_up([], nil, last_sent, last_received)
+  end
+
+  defp caught_up_query(%SubscriptionState{} = data, events, pending, last_sent, last_received),
+    do: caught_up(data, events, pending, last_sent, last_received)
+
+  # The position a query subscription's catch-up read scanned to: every event above
+  # `last_sent` and at or below it is a row of the read or of a type the subscription does
+  # not consume. It is recorded as one filtered event, as `enqueue_events/2` records an event
+  # the selector filters out: sent, acknowledged, and received. So the checkpoint passes it
+  # once every event sent before it is acknowledged, and `last_sent` and `last_received` both
+  # reach it, so a catch-up that has read every event of its types ends.
+  defp track_bound(%SubscriptionState{last_sent: last_sent} = data, bound)
+       when bound > last_sent do
+    %SubscriptionState{acknowledged_event_numbers: acknowledged_event_numbers} = data
+
+    %SubscriptionState{
+      data
+      | acknowledged_event_numbers: MapSet.put(acknowledged_event_numbers, bound)
+    }
+    |> track_sent(bound)
+    |> track_last_received(bound)
+  end
+
+  defp track_bound(%SubscriptionState{} = data, _bound), do: data
 
   # Batches the publisher sent with events at or below `last_received`, while subscribed:
   # usually a late notification of events a catch-up read already delivered, ignored. A
