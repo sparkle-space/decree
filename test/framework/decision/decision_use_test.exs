@@ -220,6 +220,107 @@ defmodule Decree.Decision.UseTest do
     end
   end
 
+  describe "the fold" do
+    # A decision the build takes but for its fold, which `evolve` defines.
+    defp folding(evolve) do
+      name = "Decree.Decision.UseTest.Folding#{System.unique_integer([:positive])}"
+
+      Code.eval_string("""
+      defmodule #{name} do
+        use Decree.Decision, create: false
+
+        def command_window_ms, do: 1
+        def query(_command, _context), do: []
+        def initial_state, do: nil
+        def decide(_state, _command), do: nil
+
+        #{evolve}
+      end
+      """)
+
+      Module.concat([name])
+    end
+
+    test "is `evolve/2` or `evolve/3`, and `__decision__/0` says which" do
+      assert %{evolve_keys?: false} =
+               folding("def evolve(state, _event), do: state").__decision__()
+
+      decision = folding("def evolve(state, _event, _matched_keys), do: state")
+
+      assert %{evolve_keys?: true} = decision.__decision__()
+      assert decision.evolve(:state, :event, [:key]) == :state
+    end
+
+    test "fails the build with both" do
+      assert_raise ArgumentError, ~r/defines both `evolve\/2` and `evolve\/3`/, fn ->
+        folding("""
+        def evolve(state, _event), do: state
+        def evolve(state, _event, _matched_keys), do: state
+        """)
+      end
+    end
+
+    test "fails the build with neither" do
+      assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
+        folding("")
+      end
+    end
+
+    test "fails the build with an `evolve/3` whose keys have a default, which defines both" do
+      assert_raise ArgumentError, ~r/defines both `evolve\/2` and `evolve\/3`/, fn ->
+        folding("def evolve(state, _event, _matched_keys \\\\ []), do: state")
+      end
+    end
+
+    test "counts a public function only, so a private helper of the other arity builds" do
+      assert %{evolve_keys?: false} =
+               folding("""
+               def evolve(state, event), do: evolve(state, event, [])
+               defp evolve(state, _event, _keys), do: state
+               """).__decision__()
+
+      assert %{evolve_keys?: true} =
+               folding("""
+               def evolve(state, event, _matched_keys), do: evolve(state, event)
+               defp evolve(state, _event), do: state
+               """).__decision__()
+
+      assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
+        folding("defp evolve(state, _event), do: state")
+      end
+    end
+
+    test "fails under the compiler too, where the module is not loaded yet" do
+      name = "Decree.Decision.UseTest.CompiledFold#{System.unique_integer([:positive])}"
+
+      source = """
+      defmodule #{name} do
+        use Decree.Decision, create: false
+
+        def command_window_ms, do: 1
+        def query(_command, _context), do: []
+        def initial_state, do: nil
+        def evolve(state, _event), do: state
+        def evolve(state, _event, _matched_keys), do: state
+        def decide(_state, _command), do: nil
+      end
+      """
+
+      capture_io(:stderr, fn ->
+        assert {_dir, {:error, errors, _warnings}} = build(name, source)
+
+        assert Enum.any?(errors, &(&1.message =~ "defines both `evolve/2` and `evolve/3`"))
+      end)
+    end
+
+    test "is either callback, each optional" do
+      optional = Decree.Decision.behaviour_info(:optional_callbacks)
+
+      assert {:evolve, 2} in optional
+      assert {:evolve, 3} in optional
+    end
+  end
+
   describe "optional callbacks" do
     test "`admit/2` defaults to `:ok` and can be overridden" do
       assert compile("").admit(:state, :command) == :ok
@@ -408,6 +509,7 @@ defmodule Decree.Decision.UseTest do
                command_window_ms: 0,
                decide: 2,
                evolve: 2,
+               evolve: 3,
                followup_query: 3,
                index_families: 0,
                initial_state: 0,

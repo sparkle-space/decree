@@ -60,6 +60,7 @@ defmodule Decree.Decision.RuleUseTest do
   describe "the build refuses" do
     for {callback, source} <- [
           {"evolve/2", "def evolve(state, _event), do: state"},
+          {"evolve/3", "def evolve(state, _event, _matched_keys), do: state"},
           {"decide/2", "def decide(_state, _command), do: nil"},
           {"admit/2", "def admit(_state, _command), do: :ok"},
           {"scope_tags/1", "def scope_tags(_command), do: []"},

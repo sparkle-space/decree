@@ -124,6 +124,108 @@ defmodule Decree.Decision.AssertionsTest do
     end
   end
 
+  describe "a decision on `evolve/3`" do
+    defmodule KeyedClaimDecision do
+      # Tells the test process each event it folds, with its keys.
+      use Decree.Decision, create: false
+
+      alias Decree.DecisionFixtures.{Claim, Claimed}
+
+      def command_window_ms, do: 1
+
+      def query(%Claim{scope: scope}, _tag_context) do
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> scope], key: :scope]]
+      end
+
+      def initial_state, do: :free
+
+      def evolve(_state, %Claimed{} = event, matched_keys) do
+        send(self(), {:evolved, event, matched_keys})
+
+        {:claimed, matched_keys}
+      end
+
+      def decide({:claimed, _keys}, %Claim{}), do: {:error, :already_claimed}
+
+      def decide(:free, %Claim{} = command) do
+        %Claimed{claim_id: command.claim_id, scope: command.scope}
+      end
+    end
+
+    test "folds a given `{event, keys}` with its keys" do
+      given = %Claimed{claim_id: "other"}
+
+      assert assert_refuses(KeyedClaimDecision, [{given, [:scope]}], command(), :already_claimed) ==
+               :ok
+
+      assert_received {:evolved, ^given, [:scope]}
+
+      assert decision_result(KeyedClaimDecision, [{given, []}], command()) ==
+               {:error, :already_claimed}
+
+      assert_received {:evolved, ^given, []}
+    end
+
+    test "raises on a bare given event, never answering `{:error, _}`" do
+      for run <- [
+            fn ->
+              assert_refuses(KeyedClaimDecision, [%Claimed{}], command(), :already_claimed)
+            end,
+            fn -> decision_result(KeyedClaimDecision, [%Claimed{}], command()) end,
+            fn -> assert_decides(KeyedClaimDecision, [%Claimed{}], command(), %Claimed{}) end
+          ] do
+        assert_raise ArgumentError, ~r/\{event, keys\}/, run
+      end
+
+      refute_received {:evolved, _event, _keys}
+    end
+
+    test "answers the new events with `returning: :events`, and folds none of them" do
+      assert decision_result(KeyedClaimDecision, [], command()) ==
+               {:ok, [%Claimed{claim_id: "id", scope: "s"}]}
+
+      refute_received {:evolved, _event, _keys}
+    end
+
+    test "raises on `returning: :aggregate_state`, naming a dispatch" do
+      assert_raise ArgumentError, ~r/dispatch/, fn ->
+        decision_result(KeyedClaimDecision, [], command(), returning: :aggregate_state)
+      end
+
+      # A refusal too: no state is answered either way.
+      assert_raise ArgumentError, ~r/dispatch/, fn ->
+        decision_result(KeyedClaimDecision, [{%Claimed{}, []}], command(),
+          returning: :aggregate_state
+        )
+      end
+    end
+
+    test "`assert_decides/5` answers `:ok`, with no `evolve/3` call for a decided event" do
+      expected = %Claimed{claim_id: "id", scope: "s"}
+
+      assert assert_decides(KeyedClaimDecision, [], command(), expected) == :ok
+
+      refute_received {:evolved, _event, _keys}
+
+      assert_raise ExUnit.AssertionError, ~r/but it refused with/, fn ->
+        assert_decides(KeyedClaimDecision, [{%Claimed{}, []}], command(), %Claimed{})
+      end
+    end
+  end
+
+  describe "a decision on `evolve/2`" do
+    test "raises on a given `{event, keys}`, never answering `{:error, _}`" do
+      given = [{%Claimed{}, [:scope]}]
+
+      for run <- [
+            fn -> assert_refuses(ClaimDecision, given, command(), :already_claimed) end,
+            fn -> decision_result(ClaimDecision, given, command()) end
+          ] do
+        assert_raise ArgumentError, ~r/evolve\/2/, run
+      end
+    end
+  end
+
   describe "`assert_query_items/4`" do
     test "checks `query/2`" do
       item = [types: [Atom.to_string(Claimed)], tags: ["scope:s"]]
