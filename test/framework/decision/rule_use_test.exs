@@ -60,7 +60,6 @@ defmodule Decree.Decision.RuleUseTest do
   describe "the build refuses" do
     for {callback, source} <- [
           {"evolve/2", "def evolve(state, _event), do: state"},
-          {"evolve/3", "def evolve(state, _event, _matched_keys), do: state"},
           {"decide/2", "def decide(_state, _command), do: nil"},
           {"admit/2", "def admit(_state, _command), do: :ok"},
           {"scope_tags/1", "def scope_tags(_command), do: []"},
@@ -73,6 +72,16 @@ defmodule Decree.Decision.RuleUseTest do
           compile("", unquote(source))
         end
       end
+    end
+
+    test "nothing of `evolve/3`, and warns of it: a rule never folds" do
+      {rule, stderr} =
+        with_io(:stderr, fn ->
+          compile("", "def evolve(state, _event, _matched_keys), do: state")
+        end)
+
+      assert stderr =~ "uses Decree.Decision.Rule and defines `evolve/3`"
+      assert rule.evolve(:state, :event, [:key]) == :state
     end
 
     test "being an event handler" do

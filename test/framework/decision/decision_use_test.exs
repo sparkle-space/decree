@@ -4,7 +4,10 @@ defmodule Decree.Decision.UseTest do
   import Decree.BuildFixture, only: [build: 2]
   import ExUnit.CaptureIO
 
-  alias Decree.DecisionFixtures.{ClaimDecision, TightDecision}
+  alias Decree.Aggregates.ExecutionContext
+  alias Decree.Decision.Dispatch
+  alias Decree.DecisionFixtures.{App, Claim, ClaimDecision, TightDecision}
+  alias Decree.UUID
 
   # A decision the build takes, but for what a test adds.
   defp compile(opts, body \\ "") do
@@ -222,7 +225,7 @@ defmodule Decree.Decision.UseTest do
 
   describe "the fold" do
     # A decision the build takes but for its fold, which `evolve` defines.
-    defp folding(evolve) do
+    defp folding(evolve, query \\ "def query(_command, _context), do: []") do
       name = "Decree.Decision.UseTest.Folding#{System.unique_integer([:positive])}"
 
       Code.eval_string("""
@@ -230,7 +233,7 @@ defmodule Decree.Decision.UseTest do
         use Decree.Decision, create: false
 
         def command_window_ms, do: 1
-        def query(_command, _context), do: []
+        #{query}
         def initial_state, do: nil
         def decide(_state, _command), do: nil
 
@@ -251,25 +254,62 @@ defmodule Decree.Decision.UseTest do
       assert decision.evolve(:state, :event, [:key]) == :state
     end
 
-    test "fails the build with both" do
-      assert_raise ArgumentError, ~r/defines both `evolve\/2` and `evolve\/3`/, fn ->
-        folding("""
-        def evolve(state, _event), do: state
-        def evolve(state, _event, _matched_keys), do: state
-        """)
-      end
+    # A fold the build warns of, built where its warning is captured: `{decision, stderr}`.
+    defp folding_warned(evolve, query \\ "def query(_command, _context), do: []") do
+      with_io(:stderr, fn -> folding(evolve, query) end)
     end
 
-    test "fails the build with neither" do
-      assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
-        folding("")
-      end
+    @keyed_query ~S|def query(_command, _context), do: [[types: ["Elixir.T"], tags: ["t:1"], key: :k]]|
+
+    # A keyed item, sent through the dispatch with no store: the parse refuses it before any read.
+    defp keyed_dispatch(decision) do
+      claim_id = UUID.uuid4()
+      command = %Claim{command_id: UUID.uuid4(), claim_id: claim_id, scope: "s"}
+
+      context = %ExecutionContext{
+        command: command,
+        identity: :claim_id,
+        aggregate_identity: claim_id,
+        metadata: %{}
+      }
+
+      Dispatch.execute(App, decision, "fold-" <> claim_id, "fold-", context)
     end
 
-    test "fails the build with an `evolve/3` whose keys have a default, which defines both" do
-      assert_raise ArgumentError, ~r/defines both `evolve\/2` and `evolve\/3`/, fn ->
-        folding("def evolve(state, _event, _matched_keys \\\\ []), do: state")
-      end
+    test "warns with both, folds with `evolve/2`, and refuses a keyed item" do
+      {decision, stderr} =
+        folding_warned(
+          """
+          def evolve(state, _event), do: state
+          def evolve(state, _event, _matched_keys), do: state
+          """,
+          @keyed_query
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert stderr =~ "folds with `evolve/2`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
+    end
+
+    test "warns with neither, and folds with `evolve/2`, which is not there" do
+      {decision, stderr} = folding_warned("")
+
+      assert stderr =~ "defines neither `evolve/2` nor `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      refute function_exported?(decision, :evolve, 2)
+    end
+
+    test "warns of an `evolve/3` whose keys have a default, which defines both" do
+      {decision, stderr} =
+        folding_warned(
+          "def evolve(state, _event, _matched_keys \\\\ []), do: state",
+          @keyed_query
+        )
+
+      assert stderr =~ "defines both `evolve/2` and `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
+      assert {:error, :invalid_query} = keyed_dispatch(decision)
     end
 
     # Elixir warns of a private function named as a callback, which is its own say, not the build
@@ -287,14 +327,15 @@ defmodule Decree.Decision.UseTest do
                  def evolve(state, event, _matched_keys), do: evolve(state, event)
                  defp evolve(state, _event), do: state
                  """).__decision__()
-
-        assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
-          folding("defp evolve(state, _event), do: state")
-        end
       end)
+
+      {decision, stderr} = folding_warned("defp evolve(state, _event), do: state")
+
+      assert stderr =~ "defines neither `evolve/2` nor `evolve/3`"
+      assert %{evolve_keys?: false} = decision.__decision__()
     end
 
-    test "fails under the compiler too, where the module is not loaded yet" do
+    test "warns under the compiler too, where the module is not loaded yet" do
       name = "Decree.Decision.UseTest.CompiledFold#{System.unique_integer([:positive])}"
 
       source = """
@@ -311,9 +352,9 @@ defmodule Decree.Decision.UseTest do
       """
 
       capture_io(:stderr, fn ->
-        assert {_dir, {:error, errors, _warnings}} = build(name, source)
+        assert {_dir, {:ok, _modules, %{compile_warnings: warnings}}} = build(name, source)
 
-        assert Enum.any?(errors, &(&1.message =~ "defines both `evolve/2` and `evolve/3`"))
+        assert Enum.any?(warnings, &(&1.message =~ "defines both `evolve/2` and `evolve/3`"))
       end)
     end
 

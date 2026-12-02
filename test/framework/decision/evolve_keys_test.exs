@@ -13,6 +13,11 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedPersonal do
   defstruct [:command_id, :claim_id, :scope, script: %{}]
 end
 
+defmodule Decree.Decision.EvolveKeysTest.KeyedRaising do
+  @moduledoc false
+  defstruct [:command_id, :claim_id, :scope, script: %{}]
+end
+
 defmodule Decree.Decision.EvolveKeysTest.Folding do
   @moduledoc false
 
@@ -85,6 +90,38 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedPersonalDecision do
   @personal_fold [Decree.PersonalFields.Fixtures.Events.Registered]
 end
 
+defmodule Decree.Decision.EvolveKeysTest.KeyedRaisingDecision do
+  @moduledoc false
+
+  # A decision folding with `evolve/3` that does not use `Decree.PersonalFields.Aggregate`. Its
+  # fold raises on a `Claimed` noted "raise" and has no clause for one noted "no clause", the
+  # keys among a clause error's arguments.
+  use Decree.Decision, create: false
+
+  alias Decree.DecisionFixtures.Claimed
+
+  def command_window_ms, do: Decree.DecisionFixtures.command_window_ms()
+
+  def query(command, tag_context), do: command.script.query.(command, tag_context)
+
+  def initial_state, do: []
+
+  def evolve(_state, %Claimed{note: "raise"}, _matched_keys) do
+    raise ArgumentError, "the fold refused"
+  end
+
+  def evolve(state, %Claimed{note: note} = event, matched_keys) when note != "no clause" do
+    state ++ [{event, matched_keys}]
+  end
+
+  def decide(state, command) do
+    case command.script do
+      %{decide: decide} -> decide.(state, command)
+      _script -> %Claimed{claim_id: command.claim_id, scope: command.scope}
+    end
+  end
+end
+
 defmodule Decree.Decision.EvolveKeysTest.Router do
   @moduledoc false
   use Decree.Commands.Router
@@ -95,8 +132,12 @@ defmodule Decree.Decision.EvolveKeysTest.Router do
     KeyedCreateDecision,
     KeyedDecision,
     KeyedPersonal,
-    KeyedPersonalDecision
+    KeyedPersonalDecision,
+    KeyedRaising,
+    KeyedRaisingDecision
   }
+
+  middleware Decree.DecisionFixtures.RecordingMiddleware
 
   decide(Keyed, to: KeyedDecision, identity: :claim_id, identity_prefix: "keyed-")
   decide(KeyedCreate, to: KeyedCreateDecision, identity: :claim_id, identity_prefix: "kcreate-")
@@ -106,6 +147,8 @@ defmodule Decree.Decision.EvolveKeysTest.Router do
     identity: :claim_id,
     identity_prefix: "kpersonal-"
   )
+
+  decide(KeyedRaising, to: KeyedRaisingDecision, identity: :claim_id, identity_prefix: "kraise-")
 end
 
 defmodule Decree.Decision.EvolveKeysTest.KeyedApp do
@@ -117,7 +160,7 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedApp do
     personal_metadata_keys: [:email],
     event_store: [
       event_store: Decree.FrameworkEventStore,
-      conditional_appends: [stream_prefixes: ["keyed-", "kcreate-", "kpersonal-"]]
+      conditional_appends: [stream_prefixes: ["keyed-", "kcreate-", "kpersonal-", "kraise-"]]
     ],
     registry: :local
 
@@ -134,16 +177,31 @@ defmodule Decree.Decision.EvolveKeysTest do
   use Decree.DecisionStoreCase
 
   import Decree.PersonalFields.Fixtures, only: [email: 1]
+  import ExUnit.CaptureLog
 
   alias Decree.Aggregates.ExecutionContext
-  alias Decree.Decision.EvolveKeysTest.{Keyed, KeyedApp, KeyedCreate, KeyedPersonal}
+  alias Decree.Decision.EvolveKeysTest.{Keyed, KeyedApp, KeyedCreate, KeyedPersonal, KeyedRaising}
   alias Decree.Event.Append
   alias Decree.EventStore.EventData
+  alias Decree.Middleware.Pipeline
   alias Decree.PersonalFields.Envelope
   alias Decree.PersonalFields.Fixtures.Events.{Registered, Unfolded}
   alias Decree.PersonalFields.Fixtures.Keys
+  alias Decree.PersonalFields.RedactedError
 
   @read_query [:decree, :event_store, :read_query, :start]
+  @exception [:decree, :decision, :execute, :exception]
+
+  @decision_events [
+    [:decree, :decision, :execute, :start],
+    [:decree, :decision, :execute, :stop],
+    @exception,
+    [:decree, :decision, :read],
+    [:decree, :decision, :retry],
+    [:decree, :decision, :refused],
+    [:decree, :application, :dispatch, :start],
+    [:decree, :application, :dispatch, :stop]
+  ]
   @claimed Atom.to_string(Claimed)
   @released Atom.to_string(Released)
 
@@ -491,6 +549,104 @@ defmodule Decree.Decision.EvolveKeysTest do
                        ]}
 
       assert Envelope.envelope?(envelope)
+    end
+  end
+
+  describe "a raise from a decision on `evolve/3` that does not list its fold" do
+    # The secret rides in an item's key alone, built in the query's closure: telemetry's metadata
+    # holds the command, so a secret in one of its fields would show however the raise is
+    # reported.
+    setup do
+      attach_telemetry(@decision_events)
+
+      [secret: "secret-key-#{System.unique_integer([:positive])}"]
+    end
+
+    defp leaks?(term, value) do
+      inspect(term, limit: :infinity, printable_limit: :infinity) =~ value
+    end
+
+    defp flush_telemetry(collected \\ []) do
+      receive do
+        {:telemetry, _event, _measurements, _metadata} = message ->
+          flush_telemetry([message | collected])
+      after
+        0 -> collected
+      end
+    end
+
+    # The leaks first, then the shape, so a fold that leaks says so before anything else fails.
+    defp assert_redacted(command, type, secret) do
+      log = capture_log(fn -> send(self(), {:answer, KeyedApp.dispatch(command)}) end)
+
+      assert_received {:answer, answer}
+      assert_received {:telemetry, @exception, measurements, metadata}
+      assert_received {:middleware, :after_failure, %Pipeline{} = pipeline}
+
+      refute log =~ secret
+      refute leaks?({measurements, metadata}, secret)
+      refute leaks?(answer, secret)
+      refute leaks?(pipeline, secret)
+      refute leaks?(flush_telemetry(), secret)
+
+      assert {:error, %RedactedError{type: ^type}} = answer
+
+      assert %{kind: :error, reason: %RedactedError{type: ^type}, stacktrace: stacktrace} =
+               metadata
+
+      assert Enum.all?(stacktrace, fn frame -> is_integer(elem(frame, tuple_size(frame) - 2)) end)
+      assert {:error, %RedactedError{type: ^type}} = pipeline.response
+      assert log =~ inspect(RedactedError)
+    end
+
+    defp raising_command(secret, opts) do
+      query = fn command, _context ->
+        [keyed([@claimed], ["scope:" <> command.scope], secret)]
+      end
+
+      scripted([query: query] ++ opts, KeyedRaising)
+    end
+
+    test "from the read's fold, with no clause for the event, is redacted", %{secret: secret} do
+      command = raising_command(secret, [])
+
+      seed(
+        %Claimed{scope: command.scope, note: "no clause"},
+        ["scope:" <> command.scope],
+        KeyedApp
+      )
+
+      assert_redacted(command, FunctionClauseError, secret)
+    end
+
+    test "from the read's fold, raising, is redacted", %{secret: secret} do
+      command = raising_command(secret, [])
+
+      seed(%Claimed{scope: command.scope, note: "raise"}, ["scope:" <> command.scope], KeyedApp)
+
+      assert_redacted(command, ArgumentError, secret)
+    end
+
+    test "from the decided fold, with no clause for the new event, is redacted", %{secret: secret} do
+      decide = fn _state, command ->
+        %Claimed{claim_id: command.claim_id, scope: command.scope, note: "no clause"}
+      end
+
+      command = raising_command(secret, decide: decide)
+
+      assert_redacted(command, FunctionClauseError, secret)
+      assert stored("kraise-" <> command.claim_id, KeyedApp) == []
+    end
+
+    test "from the decided fold, raising, is redacted", %{secret: secret} do
+      decide = fn _state, command ->
+        %Claimed{claim_id: command.claim_id, scope: command.scope, note: "raise"}
+      end
+
+      command = raising_command(secret, decide: decide)
+
+      assert_redacted(command, ArgumentError, secret)
+      assert stored("kraise-" <> command.claim_id, KeyedApp) == []
     end
   end
 end
