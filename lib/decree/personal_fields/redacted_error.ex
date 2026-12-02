@@ -37,39 +37,70 @@ defmodule Decree.PersonalFields.RedactedError do
 
   defguardp sqlstate_char(char) when char in ?0..?9 or char in ?A..?Z
 
+  @classes [:unavailable, :retryable, :rejected]
+
+  # It names a `type` or a `pg_code` only as `redact/1` would keep it, because a hand-built one
+  # reaches `Exception.message/1` without `redact/1`.
   @impl true
-  def message(%__MODULE__{type: type, pg_code: pg_code}) when is_binary(pg_code) do
-    "#{inspect(type)} (#{pg_code}) raised with a decrypted personal field in hand, " <>
+  def message(%__MODULE__{type: type, pg_code: pg_code}) do
+    shown_code =
+      case sqlstate(pg_code) do
+        nil -> ""
+        code -> " (" <> code <> ")"
+      end
+
+    "#{inspect(usable_type(type))}#{shown_code} raised with a decrypted personal field in hand, " <>
       "details redacted"
   end
 
-  def message(%__MODULE__{type: type}) do
-    "#{inspect(type)} raised with a decrypted personal field in hand, details redacted"
-  end
-
   @doc """
-  Answers the stand-in for `exception`. A `Decree.PersonalFields.RedactedError` is answered
-  unchanged, so an error redacted twice keeps what the first redaction kept.
+  Answers the stand-in for `exception`. A `Decree.PersonalFields.RedactedError` is answered with
+  each field checked again, so one decree built is answered unchanged and an error redacted
+  twice keeps what the first redaction kept: a `type` that is not an atom becomes
+  `Decree.PersonalFields.RedactedError`, and a `pg_code` or `class` redaction would not give is
+  cleared.
   """
   @spec redact(Exception.t()) :: t
-  def redact(%__MODULE__{} = redacted), do: redacted
+  def redact(%__MODULE__{type: type, pg_code: pg_code, class: class}) do
+    %__MODULE__{
+      type: usable_type(type),
+      pg_code: sqlstate(pg_code),
+      class: if(class in @classes, do: class)
+    }
+  end
 
   def redact(%Postgrex.Error{postgres: nil}),
     do: %__MODULE__{type: Postgrex.Error, class: :unavailable}
 
-  def redact(%Postgrex.Error{postgres: %{pg_code: <<a, b, c, d, e>> = pg_code}})
-      when sqlstate_char(a) and sqlstate_char(b) and sqlstate_char(c) and sqlstate_char(d) and
-             sqlstate_char(e) do
-    %__MODULE__{type: Postgrex.Error, pg_code: pg_code, class: database_class(pg_code)}
-  end
+  def redact(%Postgrex.Error{} = error) do
+    case sqlstate(pg_code(error)) do
+      # SQLSTATE fields with no valid code, as only a hand-built error has.
+      nil ->
+        %__MODULE__{type: Postgrex.Error, class: :rejected}
 
-  # SQLSTATE fields with no valid code, as only a hand-built error has.
-  def redact(%Postgrex.Error{}), do: %__MODULE__{type: Postgrex.Error, class: :rejected}
+      pg_code ->
+        %__MODULE__{type: Postgrex.Error, pg_code: pg_code, class: database_class(pg_code)}
+    end
+  end
 
   def redact(%DBConnection.ConnectionError{}),
     do: %__MODULE__{type: DBConnection.ConnectionError, class: :unavailable}
 
   def redact(%{__struct__: type}), do: %__MODULE__{type: type}
+
+  defp usable_type(type) when is_atom(type), do: type
+  defp usable_type(_type), do: __MODULE__
+
+  defp pg_code(%{postgres: %{pg_code: pg_code}}), do: pg_code
+  defp pg_code(_error), do: nil
+
+  # A SQLSTATE: five characters, each `0`-`9` or `A`-`Z`.
+  defp sqlstate(<<a, b, c, d, e>> = pg_code)
+       when sqlstate_char(a) and sqlstate_char(b) and sqlstate_char(c) and sqlstate_char(d) and
+              sqlstate_char(e),
+       do: pg_code
+
+  defp sqlstate(_pg_code), do: nil
 
   # Classified from the code alone, so `Decree.Store.AppendError` sees no other field.
   defp database_class(pg_code) do
