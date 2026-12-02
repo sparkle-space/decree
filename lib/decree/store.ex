@@ -480,6 +480,7 @@ defmodule Decree.Store do
           | {:concurrency_limit, pos_integer()}
           | {:max_size, pos_integer()}
           | {:partition_by, (Decree.Store.RecordedEvent.t() -> any())}
+          | {:query, [String.t()]}
           | {:start_from, :origin | :current | non_neg_integer()}
           | {:timeout, timeout()}
           | {:transient, boolean()}
@@ -738,7 +739,8 @@ defmodule Decree.Store do
 
         {start_from, opts} = Keyword.pop(opts, :start_from, :origin)
 
-        with {:ok, start_from} <-
+        with :ok <- Subscriptions.validate_query(stream_uuid, opts),
+             {:ok, start_from} <-
                Stream.start_from(conn, stream_uuid, start_from,
                  schema: schema,
                  timeout: query_timeout
@@ -1760,6 +1762,9 @@ defmodule Decree.Store do
       - `selector` to define a function to filter each event, i.e. returns
         only those elements for which the function returns a truthy value.
 
+      - `query`, on `$all` only, a list of stored event type strings: the subscription
+        reads only the events of those types. See "Query subscriptions" below.
+
       - `mapper` to define a function to map each recorded event before sending
         to the subscriber.
 
@@ -2015,7 +2020,7 @@ defmodule Decree.Store do
   subscription never skips such an event and never crashes on it: it holds before it.
 
   The subscription delivers the events before it as usual. Once those are acknowledged
-  (or filtered out by its `selector`), it writes its checkpoint at once, whatever its
+  (or filtered out by its `selector` or its `query`), it writes its checkpoint at once, whatever its
   `checkpoint_threshold` or `checkpoint_after`, sends each subscriber
   `{:subscription_lock_lost, subscription}`, and releases its advisory lock, so another
   instance, one that knows the type, can take the lock and deliver the event. The
@@ -2076,6 +2081,40 @@ defmodule Decree.Store do
   A transient subscription alarms and stops with reason
   `{:shutdown, {:undecodable_event, class}}`.
 
+  ## Query subscriptions
+
+  A `$all` subscription takes `query:`, a list of stored event type strings, and reads only
+  the events of those types (sparkle-space/sparklespace#9636). The store never resolves a
+  type to a module. `query:` on any other stream, or anything but a list of strings, is
+  refused with `{:error, :invalid_query}`. The subscription is the `$all` subscription of its
+  name, with the same row, lock and `$all` positions, and the query is not stored, so a
+  subscriber can move between an unfiltered subscription and a query under one name with no
+  reset.
+
+  Each catch-up read is one statement, read in one snapshot: `$all`'s head, the events of the
+  query's types after the subscription's position, up to `max_size`, and the first position
+  after it of every other stored type. An event of a type it does not read is passed as a
+  `selector` passes one: the read's bound, the position it scanned to, is recorded as one
+  filtered event once the events it read have been sent, so a checkpoint reaches the head
+  even when the recent events are of types it does not consume, and a read that finds none
+  checkpoints it as an acknowledgement does. The bound is the head, or the last event read when
+  `max_size` cut the read, and never at or past an event the subscription holds before.
+  While caught up, an event of a batch the store sends is delivered only when its type is in
+  the query and the `selector`, if any, selects it.
+
+  The hold stays for types this instance does not know: a query subscription holds before
+  the first event of a type its serializer does not know, whether its query names that type
+  or not, as "Unknown event types" describes. It never reads an event of a known type outside
+  its query, so a corrupt event of such a type does not hold it, as "Undecodable events"
+  describes for the subscriptions that read its type.
+
+  A query subscription finds events by their `event_types` rows. Every append writes one
+  since store migration 1.5.0 created the table, through `append_events_v5`, which every
+  decree release calls, so it needs every application appending to the store to run decree
+  0.1.0 or later. Store migration 1.12.0 adds the row of each event that has none, as a store
+  migrated from a schema older than 1.5.0 holds: run it before any instance subscribes with
+  a query.
+
   """
   @callback subscribe_to_stream(
               stream_uuid :: String.t(),
@@ -2088,12 +2127,15 @@ defmodule Decree.Store do
               | {:error, :subscription_already_exists}
               | {:error, :too_many_subscribers}
               | {:error, :invalid_head_check_interval}
+              | {:error, :invalid_query}
               | {:error, reason :: term}
 
   @doc """
   Create a subscription to all streams. By default the subscription is persistent.
 
-  See `c:Decree.Store.subscribe_to_stream/4` for options.
+  See `c:Decree.Store.subscribe_to_stream/4` for options. With `query:`, a list of stored
+  event type strings, it reads only the events of those types and still holds before an
+  event of a type this instance does not know (see "Query subscriptions" there).
 
   ## Example
 
@@ -2124,6 +2166,7 @@ defmodule Decree.Store do
               | {:error, :subscription_already_exists}
               | {:error, :too_many_subscribers}
               | {:error, :invalid_head_check_interval}
+              | {:error, :invalid_query}
               | {:error, reason :: term}
 
   @doc """

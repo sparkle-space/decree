@@ -14,6 +14,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionState do
     :subscription_name,
     :subscription_id,
     :selector,
+    # A `$all` subscription's `query:`, the stored types its catch-up read reads, or `nil` to
+    # read every event (sparkle-space/sparklespace#9636).
+    :query,
     :mapper,
     :max_size,
     :partition_by,
@@ -58,6 +61,10 @@ defmodule Decree.Store.Subscriptions.SubscriptionState do
     # it is read or enqueued, and once the events before it are drained the subscription
     # holds (see `SubscriptionFsm`).
     hold_pending: nil,
+    # A query subscription's catch-up read's bound, the position it scanned to, until the
+    # read's rows are all sent: then it is tracked as one filtered event (see
+    # `SubscriptionFsm`, sparkle-space/sparklespace#9636). `nil` when there is none.
+    pending_bound: nil,
     # While held, `%{event_number:, type:, cause:, attempt:, wait:}`: the event held before
     # and why, the number of the alarm (one per hold and per failed probe), and the wait
     # drawn for the next probe.
@@ -92,7 +99,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionState do
         acknowledged_event_numbers: MapSet.new(),
         in_flight_event_numbers: [],
         checkpoints_pending: 0,
-        hold_pending: nil
+        hold_pending: nil,
+        pending_bound: nil
     }
   end
 

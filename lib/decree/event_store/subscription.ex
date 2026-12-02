@@ -19,7 +19,7 @@ defmodule Decree.EventStore.Subscription do
           backoff: any(),
           concurrency: pos_integer(),
           partition_by: (RecordedEvent -> any()) | nil,
-          subscribe_to: EventStore.stream_uuid() | :all,
+          subscribe_to: EventStore.stream_uuid() | :all | {:query, [Decree.Query.item()]},
           subscribe_from: EventStore.start_from(),
           subscription_name: EventStore.subscription_name(),
           subscription_opts: Keyword.t(),
@@ -165,6 +165,9 @@ defmodule Decree.EventStore.Subscription do
 
       stream when is_binary(stream) ->
         stream
+
+      {:query, items} = query when is_list(items) ->
+        query
 
       invalid ->
         raise ArgumentError, message: "invalid `subscribe_to` option: " <> inspect(invalid)

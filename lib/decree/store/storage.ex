@@ -44,6 +44,12 @@ defmodule Decree.Store.Storage do
     to: Reader
 
   @doc """
+  Read the catch-up batch of a `$all` subscription with `query:`, in one statement: `$all`'s
+  head and the events of the given stored types after a position.
+  """
+  defdelegate read_query_subscription(conn, types, after_position, count, opts), to: Reader
+
+  @doc """
   Read the tags at the given positions, leaving out the given kinds, in one statement.
   """
   defdelegate read_tags(conn, positions, tag_kinds, event_types, opts), to: Reader

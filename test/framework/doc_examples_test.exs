@@ -203,7 +203,8 @@ defmodule Decree.DocExamplesTest do
       {"defmodule MyApp.ExampleHandler do", 4},
       {"defmodule MyApp.StatefulEventHandler do", 1},
       {"defmodule MyApp.ConcurrentProcessingEventHandler do", 1},
-      {"defmodule MyApp.OrderProjector do", 1}
+      {"defmodule MyApp.OrderProjector do", 1},
+      {"defmodule MyApp.RegistrationNotifier do", 1}
     ]
 
     for {first_line, occurrences} <- modules do
@@ -237,17 +238,21 @@ defmodule Decree.DocExamplesTest do
     assert DocBlocks.block!(doc, "for tenant <- [:tenant1, :tenant2, :tenant3] do") =~
              "MyApp.App.start_link(name: tenant)"
 
+    # The handler subscribed to its handled types reads its one event's type.
+    assert apply(Module.concat([@namespace, RegistrationNotifier]), :__handled_types__, []) ==
+             {:closed, [Module.concat([@namespace, AccountRegistered])]}
+
     # A `use` alone, compiled as a module's body. Its first line opens the `use` in each of the
-    # seven handlers before it too.
+    # eight handlers before it too.
     opaque = "use Decree.Event.Handler,"
     blocks = DocBlocks.blocks(doc, opaque)
-    assert length(blocks) == 8
+    assert length(blocks) == 9
     assert [module] = compile!("defmodule MyApp.OpaqueHandler do\n#{List.last(blocks)}end\n")
     assert apply(module, :__personal_fields__, []) == :opaque
 
     # Every code block in the moduledoc opens with one of these.
     selectors = Enum.map(modules ++ fragments, &elem(&1, 0)) ++ [opaque]
-    assert_covered(doc, selectors, 16)
+    assert_covered(doc, selectors, 17)
   end
 
   test "Decree.Event.Handler's callback examples compile as written" do

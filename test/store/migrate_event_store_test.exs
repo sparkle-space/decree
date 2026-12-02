@@ -258,27 +258,27 @@ defmodule Decree.Store.MigrateEventStoreTest do
   end
 
   describe "version bookkeeping" do
-    test "the store knows migration 1.11.0" do
-      assert "1.10.0" in Migrations.available_migrations()
-      assert List.last(Migrations.available_migrations()) == "1.11.0"
+    test "the store knows migration 1.12.0" do
+      assert "1.11.0" in Migrations.available_migrations()
+      assert List.last(Migrations.available_migrations()) == "1.12.0"
     end
 
-    test "a new event store records 1.11.0 and has nothing pending", %{config: config} do
+    test "a new event store records 1.12.0 and has nothing pending", %{config: config} do
       create_new_database(config)
 
-      assert schema_versions(config) == [[1, 11, 0]]
+      assert schema_versions(config) == [[1, 12, 0]]
 
       assert capture_io(fn -> migrate_eventstore(config, quiet: false, is_mix: false) end) =~
                "already migrated"
 
-      assert schema_versions(config) == [[1, 11, 0]]
+      assert schema_versions(config) == [[1, 12, 0]]
     end
 
-    test "the migration records 1.10.0 and then 1.11.0", %{config: config} do
+    test "the migration records 1.11.0 and then 1.12.0", %{config: config} do
       StorageInitializer.restore_dump!(config, "test/store/fixture/eventstore.dump")
       migrate_eventstore(config, quiet: true, is_mix: false)
 
-      assert Enum.take(schema_versions(config), -2) == [[1, 10, 0], [1, 11, 0]]
+      assert Enum.take(schema_versions(config), -2) == [[1, 11, 0], [1, 12, 0]]
 
       assert capture_io(fn -> migrate_eventstore(config, quiet: false, is_mix: false) end) =~
                "already migrated"
@@ -310,7 +310,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       migrate_eventstore(config, quiet: true, is_mix: false)
 
       assert snapshot_tables(config) == ["versioned_snapshots"]
-      assert List.last(schema_versions(config)) == [1, 11, 0]
+      assert List.last(schema_versions(config)) == [1, 12, 0]
     end
 
     test "is dropped from a named store only, and another schema's table stays",
@@ -330,8 +330,62 @@ defmodule Decree.Store.MigrateEventStoreTest do
       migrate_eventstore(config, quiet: true, is_mix: false)
 
       assert snapshot_tables(config) == ["versioned_snapshots"]
-      assert List.last(schema_versions(config)) == [1, 11, 0]
+      assert List.last(schema_versions(config)) == [1, 12, 0]
       assert legacy_row_count(config, "public") == 1
+    end
+  end
+
+  # Store migration 1.12.0 backfills the `event_types` row of every `$all` event that has
+  # none (sparkle-space/sparklespace#9636). Migration 1.5.0 created the table without a
+  # backfill, and `append_events_v1`, which a migrated store keeps, writes no row, so such a
+  # store holds events a types-only read, a query subscription's catch-up read among them,
+  # cannot see. Here a store migrated to the latest version is put back at 1.11.0 (1.12.0
+  # changes no schema) holding an event appended through `append_events_v1`.
+  describe "store migration 1.12.0" do
+    setup %{config: config} do
+      StorageInitializer.restore_dump!(config, "test/store/fixture/eventstore.dump")
+      migrate_eventstore(config, quiet: true, is_mix: false)
+
+      {:ok, conn} = config |> Config.default_postgrex_opts() |> Postgrex.start_link()
+
+      [conn: conn]
+    end
+
+    test "backfills an event with no event_types row, so a query subscription reads it", %{
+      config: config,
+      conn: conn
+    } do
+      at_1_11_0(conn)
+
+      append_v1(conn, UUID.uuid4())
+      position = all_version(conn)
+
+      assert type_rows(conn) == []
+      assert {:ok, [], nil, ^position} = query_subscription_read(conn)
+
+      migrate_eventstore(config, quiet: true, is_mix: false)
+
+      assert {:ok, [%RecordedEvent{event_number: ^position, event_type: "typed"}], nil, ^position} =
+               query_subscription_read(conn)
+
+      assert type_rows(conn) == [[position, "typed"]]
+      assert List.last(schema_versions(config)) == [1, 12, 0]
+
+      # Run again over rows it wrote, and over a row the append wrote: it adds nothing.
+      at_1_11_0(conn)
+
+      event = %EventData{event_type: "typed", data: "{}", metadata: "{}"}
+
+      assert :ok =
+               Stream.append_to_stream(conn, UUID.uuid4(), 0, [event],
+                 schema: "public",
+                 serializer: PassThroughSerializer
+               )
+
+      migrate_eventstore(config, quiet: true, is_mix: false)
+
+      assert List.last(schema_versions(config)) == [1, 12, 0]
+      assert type_rows(conn) == [[position, "typed"], [position + 1, "typed"]]
     end
   end
 
@@ -738,6 +792,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       "1\t8\t0\tNOW" -> true
       "1\t9\t0\tNOW" -> true
       "1\t10\t0\tNOW" -> true
+      "1\t11\t0\tNOW" -> true
       _line -> false
     end)
     |> reject_superseded_append_functions()
@@ -1068,9 +1123,31 @@ defmodule Decree.Store.MigrateEventStoreTest do
 
   defp type_rows(conn) do
     %Postgrex.Result{rows: rows} =
-      Postgrex.query!(conn, "SELECT position, event_type FROM public.event_types", [])
+      Postgrex.query!(
+        conn,
+        "SELECT position, event_type FROM public.event_types ORDER BY position",
+        []
+      )
 
     rows
+  end
+
+  # Puts a migrated store back at 1.11.0: forgets every later migration's record.
+  defp at_1_11_0(conn) do
+    Postgrex.query!(
+      conn,
+      "DELETE FROM public.schema_migrations WHERE (major_version, minor_version, patch_version) > (1, 11, 0)",
+      []
+    )
+  end
+
+  defp query_subscription_read(conn) do
+    Stream.read_query_forward_known(conn, ["typed"], 0, 10,
+      schema: "public",
+      serializer: PassThroughSerializer,
+      correlation_id_type: "text",
+      causation_id_type: "text"
+    )
   end
 
   defp assert_append_round_trips(config) do

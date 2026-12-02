@@ -120,6 +120,73 @@ defmodule Decree.Store.Streams.Stream do
     end
   end
 
+  # The catch-up read of a `$all` subscription with `query:` (sparkle-space/sparklespace#9636):
+  # the events of the stored `types` after `after_position`, at most `count`, read in one
+  # statement. Answers `{:ok, events, pending, bound}`, the events and pending as
+  # `read_stream_forward_known/5` answers them, deserialized up to the first event it must
+  # hold before.
+  #
+  # The statement also answers the first position of each stored type outside `types`. The
+  # first of those whose type the serializer does not know is a hold point `p`, though the
+  # query does not name the type: a newer release appended it, and only an instance that knows
+  # it may decide it is not its own (sparkle-space/sparklespace#7804). When the rows reach
+  # `p` (fewer than `count` rows, or the last one above `p`), only the rows below it are kept
+  # and the read holds at `p`. When `count` cuts the rows first, nothing is held yet, and the
+  # next read finds `p` again. A hold the rows raise themselves comes first, as it is below
+  # `p`.
+  #
+  # It also answers `bound`, the position the read scanned to: one below the event it holds
+  # before, whether the catalog's `p` or a row of its own types it could not deserialize
+  # (a bound past such a row would be checkpointed by the hold, and the row and those after
+  # it never delivered); else the last row's position when `count`
+  # cut the rows; else `$all`'s head, read in the same snapshot. Every event above
+  # `after_position` and at or below `bound` is a row or of a type the subscription does not
+  # consume (sparkle-space/sparklespace#9636).
+  def read_query_forward_known(conn, types, after_position, count, opts) do
+    {serializer, opts} = Keyword.pop(opts, :serializer)
+
+    with {:ok, head, recorded_events, outside} <-
+           Storage.read_query_subscription(conn, types, after_position, count, opts) do
+      {recorded_events, catalog_hold} =
+        cut_at_unknown_type(recorded_events, outside, count, serializer)
+
+      {events, pending} = RecordedEvent.deserialize_until_hold(recorded_events, serializer)
+
+      pending = pending || catalog_hold
+
+      bound =
+        case pending do
+          {position, _type, _cause} -> position - 1
+          nil when length(recorded_events) == count -> List.last(recorded_events).event_number
+          nil -> head
+        end
+
+      {:ok, events, pending, bound}
+    end
+  end
+
+  defp cut_at_unknown_type(recorded_events, outside, count, serializer) do
+    unknown =
+      for {type, _position} = pair <- outside,
+          not RecordedEvent.known_type?(serializer, type),
+          do: pair
+
+    case Enum.min_by(unknown, fn {_type, position} -> position end, fn -> nil end) do
+      nil ->
+        {recorded_events, nil}
+
+      {type, position} ->
+        if length(recorded_events) == count and
+             List.last(recorded_events).event_number < position do
+          {recorded_events, nil}
+        else
+          below = Enum.take_while(recorded_events, &(&1.event_number < position))
+
+          {below, {position, type, :unknown_type}}
+        end
+    end
+  end
+
   # The type of the event at `event_number` in the stream, read without deserializing it:
   # `{:ok, type}`, `{:ok, nil}` when there is no such event, or `{:error, reason}`.
   def read_event_type(conn, stream_uuid, event_number, opts) do

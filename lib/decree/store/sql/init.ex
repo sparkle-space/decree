@@ -649,11 +649,12 @@ defmodule Decree.Store.Sql.Init do
     """
   end
 
-  # record current event store schema version
+  # record current event store schema version. Store migration 1.12.0 changes no schema: it
+  # backfills `event_types` rows, which a new store's appends have always written.
   defp record_event_store_schema_version do
     """
     INSERT INTO schema_migrations (major_version, minor_version, patch_version)
-    VALUES (1, 11, 0);
+    VALUES (1, 12, 0);
     """
   end
 end

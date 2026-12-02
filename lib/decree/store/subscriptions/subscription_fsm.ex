@@ -27,6 +27,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
         start_from: opts[:start_from] || 0,
         mapper: opts[:mapper],
         selector: opts[:selector],
+        # Unique, so the catch-up read probes each type once and reads an event once.
+        query: opts[:query] && Enum.uniq(opts[:query]),
         partition_by: opts[:partition_by],
         buffer_size: opts[:buffer_size] || 1,
         checkpoint_after: opts[:checkpoint_after] || 0,
@@ -905,6 +907,22 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     next_state(:catching_up, data)
   end
 
+  # A `$all` subscription with `query:` reads only the events of its types
+  # (sparkle-space/sparklespace#9636).
+  def catch_up_from_stream(%SubscriptionState{queue_size: 0, query: types} = data)
+      when is_list(types) do
+    %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
+
+    case read_query_forward(data) do
+      {:ok, events, pending, bound} ->
+        %SubscriptionState{data | catch_up_failures: 0, pending_bound: bound}
+        |> caught_up_query(events, pending, last_sent, last_received)
+
+      {:error, reason} ->
+        hold_catch_up(data, reason)
+    end
+  end
+
   def catch_up_from_stream(%SubscriptionState{queue_size: 0} = data) do
     %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
 
@@ -1001,6 +1019,52 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
       next_state(:catching_up, data)
     end
   end
+
+  # A query subscription's catch-up read (sparkle-space/sparklespace#9636). A read that found
+  # no event of its types sends nothing, so nothing calls `notify_subscribers/1`, which applies
+  # the bound and ends in the checkpoint: it applies and checkpoints the bound itself. Every
+  # other read is a catch-up read like any other.
+  defp caught_up_query(%SubscriptionState{} = data, [], nil, last_sent, last_received) do
+    data
+    |> apply_pending_bound()
+    |> checkpoint_acknowledged()
+    |> caught_up([], nil, last_sent, last_received)
+  end
+
+  defp caught_up_query(%SubscriptionState{} = data, events, pending, last_sent, last_received),
+    do: caught_up(data, events, pending, last_sent, last_received)
+
+  # The position a query subscription's catch-up read scanned to: every event above
+  # `last_sent` and at or below it is a row of the read or of a type the subscription does
+  # not consume. It is recorded as one filtered event, as `enqueue_events/2` records an event
+  # the selector filters out: sent, acknowledged, and received. So the checkpoint passes it
+  # once every event sent before it is acknowledged, and `last_sent` and `last_received` both
+  # reach it, so a catch-up that has read every event of its types ends.
+  #
+  # Only once the read's rows are all sent (none queued): a queued row is not in flight, so
+  # the checkpoint would not wait for it, and with no subscriber connected a bound tracked at
+  # once would let the checkpoint pass queued rows. A catch-up read runs only with an empty
+  # queue, so an empty queue after it means its rows are in flight or acknowledged.
+  defp apply_pending_bound(%SubscriptionState{pending_bound: nil} = data), do: data
+
+  defp apply_pending_bound(%SubscriptionState{queue_size: 0, pending_bound: bound} = data),
+    do: track_bound(%SubscriptionState{data | pending_bound: nil}, bound)
+
+  defp apply_pending_bound(%SubscriptionState{} = data), do: data
+
+  defp track_bound(%SubscriptionState{last_sent: last_sent} = data, bound)
+       when bound > last_sent do
+    %SubscriptionState{acknowledged_event_numbers: acknowledged_event_numbers} = data
+
+    %SubscriptionState{
+      data
+      | acknowledged_event_numbers: MapSet.put(acknowledged_event_numbers, bound)
+    }
+    |> track_sent(bound)
+    |> track_last_received(bound)
+  end
+
+  defp track_bound(%SubscriptionState{} = data, _bound), do: data
 
   # Batches the publisher sent with events at or below `last_received`, while subscribed:
   # usually a late notification of events a catch-up read already delivered, ignored. A
@@ -1729,6 +1793,28 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     )
   end
 
+  defp read_query_forward(%SubscriptionState{} = data) do
+    %SubscriptionState{
+      conn: conn,
+      schema: schema,
+      serializer: serializer,
+      query: types,
+      last_sent: last_sent,
+      max_size: max_size,
+      query_timeout: query_timeout,
+      correlation_id_type: correlation_id_type,
+      causation_id_type: causation_id_type
+    } = data
+
+    Stream.read_query_forward_known(conn, types, last_sent, max_size,
+      schema: schema,
+      serializer: serializer,
+      timeout: query_timeout,
+      correlation_id_type: correlation_id_type,
+      causation_id_type: causation_id_type
+    )
+  end
+
   defp enqueue_events(%SubscriptionState{} = data, []), do: data
 
   defp enqueue_events(%SubscriptionState{} = data, [event | events]) do
@@ -1781,6 +1867,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     |> Enum.reduce(data, fn {partition_key, _pending_events}, data ->
       notify_partition_subscriber(data, partition_key)
     end)
+    |> apply_pending_bound()
     |> checkpoint_acknowledged()
   end
 
@@ -1877,6 +1964,17 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
       {_pid, subscriber} -> {:ok, subscriber}
     end
   end
+
+  # A query subscription selects only the events of its types, then as its selector does
+  # (sparkle-space/sparklespace#9636). Its catch-up read returns only those, so this filters
+  # the publisher's batches while subscribed; an event of another type is filtered as a
+  # selector filters it, acknowledged so the checkpoint passes it.
+  defp selected?(
+         %RecordedEvent{event_type: type} = event,
+         %SubscriptionState{query: types} = data
+       )
+       when is_list(types),
+       do: type in types and selected?(event, %SubscriptionState{data | query: nil})
 
   defp selected?(event, %SubscriptionState{selector: selector}) when is_function(selector, 1),
     do: selector.(event)

@@ -64,6 +64,39 @@ defmodule Decree.Store.Storage.Reader do
   end
 
   @doc """
+  The catch-up read of a `$all` subscription with `query:`: `{:ok, head, events, outside}`,
+  `$all`'s head, the events of the given stored types after `after_position`, at most `count`,
+  and `outside`, `[{event_type, position}]`, the first position after `after_position` of
+  each other stored type, read in one statement and so one snapshot.
+  """
+  def read_query_subscription(conn, types, after_position, count, opts) do
+    {correlation_id_type, opts} = Keyword.pop(opts, :correlation_id_type, "uuid")
+    {causation_id_type, opts} = Keyword.pop(opts, :causation_id_type, "uuid")
+
+    case Reader.Query.read_query_subscription(conn, types, after_position, count, opts) do
+      # The head comes from `$all`'s row, which every store has, so a read answers a row.
+      {:ok, []} ->
+        failed_to_read(@all_stream_id, :stream_not_found)
+
+      {:ok, [[head | _row] | _rows] = rows} ->
+        event_rows = for [_head | [_position, event_id | _] = event] <- rows, event_id, do: event
+
+        outside =
+          for [_head, position, nil, _uuid, _version, event_type | _] <- rows,
+              is_binary(event_type),
+              do: {event_type, position}
+
+        events =
+          Reader.EventAdapter.to_event_data(event_rows, correlation_id_type, causation_id_type)
+
+        {:ok, head, events, outside}
+
+      {:error, reason} ->
+        failed_to_read(@all_stream_id, reason)
+    end
+  end
+
+  @doc """
   Read the tags at the given positions, leaving out the given kinds and every tag of an event
   of the given types, as `%{position => [tag]}`. A position with no such row is absent.
   """
@@ -283,6 +316,14 @@ defmodule Decree.Store.Storage.Reader do
 
     defp probe_limit(true),
       do: "CASE WHEN probe.item = ANY($12::bigint[]) THEN NULL ELSE $7::bigint END"
+
+    def read_query_subscription(conn, types, after_position, count, opts) do
+      {schema, opts} = Keyword.pop(opts, :schema)
+
+      query = Statements.read_query_subscription(schema)
+
+      do_query(conn, query, [types, after_position, count], opts)
+    end
 
     def read_tags(conn, positions, tag_kinds, event_types, opts) do
       {schema, opts} = Keyword.pop(opts, :schema)
