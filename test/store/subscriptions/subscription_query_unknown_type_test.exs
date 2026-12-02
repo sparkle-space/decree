@@ -60,7 +60,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
   end
 
   describe "a query subscription meeting a type it does not know, outside its query" do
-    # Rolling-deploy case A of the design: a new pod appends a type only it knows. The old
+    # A rolling deploy: a new pod appends a type only it knows. The old
     # pod's filtered subscription holds before it, as an unfiltered one does, and the new
     # pod, which consumes the type, delivers it.
     test "holds before it, and an instance that knows the type delivers it", %{
@@ -91,7 +91,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
   end
 
   describe "the catch-up read" do
-    # The design's section 3.3: a catalog of stored types read in one statement and the rows
+    # A catalog of stored types read in one statement and the rows
     # in a second one miss a type first appended between the two. The read then has no hold
     # point, and its checkpoint would pass the event. The store's read takes the catalog in
     # the same statement, so in the same snapshot, as the rows.
@@ -233,7 +233,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryUnknownTypeTest do
     )
   end
 
-  # A model of the two-statement read the design rejects, for the test only: the catalog of
+  # A model of a two-statement read the store does not use, for the test only: the catalog of
   # stored types in one statement ...
   defp two_statement_catalog(conn, schema) do
     %Postgrex.Result{rows: rows} =

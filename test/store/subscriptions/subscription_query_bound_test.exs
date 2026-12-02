@@ -31,7 +31,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
   end
 
   describe "the bound of a query subscription's catch-up read" do
-    # The design's section 4.4: a handler gating on this subscription's `last_seen`, and the
+    # A handler gating on this subscription's `last_seen`, and the
     # lag metric, read the checkpoint. Without the bound it stops at the last consumed event.
     test "moves the checkpoint past the events it does not consume, to the head", %{
       conn: conn,
@@ -72,7 +72,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
       refute_receive {:events, _events}, 200
     end
 
-    # The design's sections 4.2 and 4.3: while catching up, the publisher's batches raise
+    # While catching up, the publisher's batches raise
     # `last_received`, and a read that finds no event of its types would leave `last_sent`
     # below it and ask to catch up again, forever. The bound raises both, so after one more
     # read the subscription is subscribed.
@@ -212,7 +212,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryBoundTest do
   end
 
   describe "the bound of a read that holds on one of its own rows" do
-    # Docs-QA F1 of the design: rows 10, 20 and 30 are of its types, 20 is corrupt, and the
+    # Rows 10, 20 and 30 are of its types, 20 is corrupt, and the
     # head is 1,000. The read delivers 10 and holds before 20. A bound at the head would be
     # checkpointed with 10's ack and written by the hold, past 20 and 30, and the next owner
     # would start above them. The bound is capped below the held event.
