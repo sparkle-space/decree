@@ -914,8 +914,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
 
     case read_query_forward(data) do
       {:ok, events, pending, bound} ->
-        %SubscriptionState{data | catch_up_failures: 0}
-        |> track_bound(bound)
+        %SubscriptionState{data | catch_up_failures: 0, pending_bound: bound}
         |> caught_up_query(events, pending, last_sent, last_received)
 
       {:error, reason} ->
@@ -1021,11 +1020,12 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   end
 
   # A query subscription's catch-up read (sparkle-space/sparklespace#9636). A read that found
-  # no event of its types sends nothing, so nothing calls `notify_subscribers/1`, which ends
-  # in the checkpoint: it checkpoints the bound itself. Every other read is a catch-up read
-  # like any other.
+  # no event of its types sends nothing, so nothing calls `notify_subscribers/1`, which applies
+  # the bound and ends in the checkpoint: it applies and checkpoints the bound itself. Every
+  # other read is a catch-up read like any other.
   defp caught_up_query(%SubscriptionState{} = data, [], nil, last_sent, last_received) do
     data
+    |> apply_pending_bound()
     |> checkpoint_acknowledged()
     |> caught_up([], nil, last_sent, last_received)
   end
@@ -1039,6 +1039,18 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # the selector filters out: sent, acknowledged, and received. So the checkpoint passes it
   # once every event sent before it is acknowledged, and `last_sent` and `last_received` both
   # reach it, so a catch-up that has read every event of its types ends.
+  #
+  # Only once the read's rows are all sent (none queued): a queued row is not in flight, so
+  # the checkpoint would not wait for it, and with no subscriber connected a bound tracked at
+  # once would let the checkpoint pass queued rows. A catch-up read runs only with an empty
+  # queue, so an empty queue after it means its rows are in flight or acknowledged.
+  defp apply_pending_bound(%SubscriptionState{pending_bound: nil} = data), do: data
+
+  defp apply_pending_bound(%SubscriptionState{queue_size: 0, pending_bound: bound} = data),
+    do: track_bound(%SubscriptionState{data | pending_bound: nil}, bound)
+
+  defp apply_pending_bound(%SubscriptionState{} = data), do: data
+
   defp track_bound(%SubscriptionState{last_sent: last_sent} = data, bound)
        when bound > last_sent do
     %SubscriptionState{acknowledged_event_numbers: acknowledged_event_numbers} = data
@@ -1854,6 +1866,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     |> Enum.reduce(data, fn {partition_key, _pending_events}, data ->
       notify_partition_subscriber(data, partition_key)
     end)
+    |> apply_pending_bound()
     |> checkpoint_acknowledged()
   end
 
