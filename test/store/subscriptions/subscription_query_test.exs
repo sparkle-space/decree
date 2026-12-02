@@ -7,9 +7,18 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryTest do
 
   import Decree.Store.SubscriptionHelpers, only: [wait_for_lock_pool: 1]
 
-  alias Decree.Store.{EventFactory, RecordedEvent, Storage, UUID, Wait}
+  alias Decree.Store.{
+    EventData,
+    EventFactory,
+    NewReleaseEvent,
+    RecordedEvent,
+    Storage,
+    UUID,
+    Wait
+  }
+
   alias Decree.Store.Storage.Appender
-  alias Decree.Store.Subscriptions.Subscription
+  alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm}
 
   @consumed "Elixir.Decree.Store.EventFactory.Event"
   @unconsumed "Elixir.Decree.Store.NewReleaseEvent"
@@ -85,6 +94,52 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryTest do
     end
   end
 
+  # Live, the publisher sends every event of `$all` once per pod. A query subscription filters
+  # each batch by its types, as a selector filters it, and records an event it does not
+  # consume as filtered (acknowledged), so its checkpoint passes it.
+  describe "the live delivery of a query subscription" do
+    test "sends only the events of its types", %{conn: conn, subscription_name: name} do
+      subscription = subscribe(name, query: [@consumed])
+      wait_until_subscribed(subscription)
+
+      :ok =
+        TestEventStore.append_to_stream(UUID.uuid4(), 0, [
+          EventFactory.create_event(nil, 1),
+          unconsumed_event(2),
+          EventFactory.create_event(nil, 3),
+          unconsumed_event(4)
+        ])
+
+      assert receive_and_ack(subscription, 2) == [1, 3]
+      refute_receive {:events, _events}, 200
+
+      Wait.until(5_000, fn -> assert %Storage.Subscription{last_seen: 4} = row(conn, name) end)
+    end
+
+    test "sends an event only when its query and its selector both select it", %{
+      subscription_name: name
+    } do
+      subscription =
+        subscribe(name,
+          query: [@consumed],
+          selector: fn %RecordedEvent{event_number: number} -> number != 3 end
+        )
+
+      wait_until_subscribed(subscription)
+
+      :ok =
+        TestEventStore.append_to_stream(UUID.uuid4(), 0, [
+          EventFactory.create_event(nil, 1),
+          unconsumed_event(2),
+          EventFactory.create_event(nil, 3),
+          EventFactory.create_event(nil, 4)
+        ])
+
+      assert receive_and_ack(subscription, 2) == [1, 4]
+      refute_receive {:events, _events}, 200
+    end
+  end
+
   describe "the query option" do
     test "is refused on a stream subscription", %{subscription_name: name} do
       assert {:error, :invalid_query} =
@@ -134,9 +189,20 @@ defmodule Decree.Store.Subscriptions.SubscriptionQueryTest do
     :ok = Appender.append(conn, nil, events, schema: schema)
   end
 
+  defp wait_until_subscribed(subscription) do
+    Wait.until(5_000, fn ->
+      assert %Subscription{subscription: %SubscriptionFsm{state: :subscribed}} =
+               :sys.get_state(subscription)
+    end)
+  end
+
+  defp unconsumed_event(number) do
+    %EventData{event_type: @unconsumed, data: %NewReleaseEvent{event: number}, metadata: %{}}
+  end
+
   defp receive_and_ack(subscription, count, acc \\ [])
 
-  defp receive_and_ack(_subscription, 0, acc), do: Enum.reverse(acc)
+  defp receive_and_ack(_subscription, count, acc) when count <= 0, do: Enum.reverse(acc)
 
   defp receive_and_ack(subscription, count, acc) do
     assert_receive {:events, events}, 5_000
