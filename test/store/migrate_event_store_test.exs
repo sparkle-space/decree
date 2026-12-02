@@ -792,6 +792,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       "1\t8\t0\tNOW" -> true
       "1\t9\t0\tNOW" -> true
       "1\t10\t0\tNOW" -> true
+      "1\t11\t0\tNOW" -> true
       _line -> false
     end)
     |> reject_superseded_append_functions()
