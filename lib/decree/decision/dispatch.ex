@@ -451,7 +451,7 @@ defmodule Decree.Decision.Dispatch do
         bounded(dispatch, [], layout(dispatch, []))
 
       items ->
-        with {:ok, parsed} <- Read.parse(own_items(dispatch, items), keys: rule_read?(dispatch)),
+        with {:ok, parsed} <- Read.parse(own_items(dispatch, items), keys: keys?(dispatch)),
              :ok <- replays_in_scope(dispatch, parsed) do
           bounded(dispatch, [], layout(dispatch, parsed))
         end
@@ -467,8 +467,13 @@ defmodule Decree.Decision.Dispatch do
   end
 
   # A read in an aggregate's process is a rule's, windowed or not, and its items may carry keys.
-  # A decision's may not.
+  # A decision's may only when it folds with `evolve/3`: one on `evolve/2` refuses a keyed item.
+  defp keys?(%__MODULE__{} = dispatch), do: rule_read?(dispatch) or evolve_keys?(dispatch)
+
   defp rule_read?(%__MODULE__{aggregate: aggregate}), do: not is_nil(aggregate)
+
+  # Only `__decision__/0` holds the switch: a rule's and a window's bounds do not.
+  defp evolve_keys?(%__MODULE__{bounds: bounds}), do: Map.get(bounds, :evolve_keys?, false)
 
   # A create's fact item is the decision's own, in the first read only. Anything but a list
   # makes an improper one here, which `Read.parse/2` refuses as it refuses anything else.
@@ -515,7 +520,7 @@ defmodule Decree.Decision.Dispatch do
           callback_answer(dispatch, error)
 
         items ->
-          with {:ok, parsed} <- Read.parse(items, keys: rule_read?(dispatch)),
+          with {:ok, parsed} <- Read.parse(items, keys: keys?(dispatch)),
                :ok <- replays_in_scope(dispatch, parsed),
                read = layout(dispatch, parsed),
                {:ok, read} <- bounded(dispatch, [first], read) do
@@ -607,12 +612,28 @@ defmodule Decree.Decision.Dispatch do
     %__MODULE__{decision: decision} = dispatch
     started = System.monotonic_time()
 
-    with {:ok, business_events, _answers} <- readable(dispatch, merged, answers) do
-      state = Enum.reduce(business_events, decision.initial_state(), &decision.evolve(&2, &1))
+    recorded = Read.business_events(merged)
+
+    with {:ok, business_events, _answers} <- readable_events(dispatch, recorded, answers) do
+      state = fold_read(dispatch, merged, recorded, business_events, decision.initial_state())
 
       telemetry_read(dispatch, merged, reads, read_time, System.monotonic_time() - started)
 
       {:ok, state}
+    end
+  end
+
+  # An `evolve/3` decision's fold takes each event with the keys of the items that matched it,
+  # read off the recorded event it was decrypted from, as `filter/5` builds a rule's.
+  defp fold_read(%__MODULE__{decision: decision} = dispatch, merged, recorded, events, state) do
+    if evolve_keys?(dispatch) do
+      recorded
+      |> Enum.zip(events)
+      |> Enum.reduce(state, fn {recorded_event, event}, state ->
+        decision.evolve(state, event, Read.matched_keys(merged, recorded_event))
+      end)
+    else
+      Enum.reduce(events, state, &decision.evolve(&2, &1))
     end
   end
 
@@ -728,11 +749,39 @@ defmodule Decree.Decision.Dispatch do
          events = events_of(shape),
          :ok <- within_batch(dispatch, events),
          # Before anything commits: a raise here has to leave the store as it was.
-         state = Enum.reduce(events, state, &decision.evolve(&2, &1)),
+         state = fold_decided(dispatch, events, state),
          {:ok, appends} <- prepare_members(dispatch, shape),
+         state = fold_decided(dispatch, events, appends, reads, state),
          :ok <- within_scope(dispatch, appends),
          :ok <- lands_fact(dispatch, appends) do
       append(dispatch, appends, merged, reads, events, state)
+    end
+  end
+
+  # The new events, folded into the state the caller gets as `aggregate_state`. An `evolve/2`
+  # decision folds them before preparing. An `evolve/3` decision folds them after it, each with
+  # the keys this dispatch's own condition items give it, matched on the type and the tags
+  # preparing derived: what a read of the same items would answer once they land. A follow-up
+  # item the new events would add on such a read is not run. Preparing commits nothing, so a
+  # raise in either fold still leaves the store as it was.
+  defp fold_decided(%__MODULE__{decision: decision} = dispatch, events, state) do
+    if evolve_keys?(dispatch),
+      do: state,
+      else: Enum.reduce(events, state, &decision.evolve(&2, &1))
+  end
+
+  defp fold_decided(%__MODULE__{decision: decision} = dispatch, events, appends, reads, state) do
+    if evolve_keys?(dispatch) do
+      keyed_items = Read.condition_keys(reads)
+      prepared = for {_stream_uuid, _version, prepared} <- appends, data <- prepared, do: data
+
+      events
+      |> Enum.zip_with(prepared, fn event, %EventData{event_type: type, tags: tags} ->
+        {event, Read.keys_matching(keyed_items, type, tags)}
+      end)
+      |> Enum.reduce(state, fn {event, keys}, state -> decision.evolve(state, event, keys) end)
+    else
+      state
     end
   end
 

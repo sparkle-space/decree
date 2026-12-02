@@ -272,22 +272,26 @@ defmodule Decree.Decision.UseTest do
       end
     end
 
+    # Elixir warns of a private function named as a callback, which is its own say, not the build
+    # check's: the module still builds.
     test "counts a public function only, so a private helper of the other arity builds" do
-      assert %{evolve_keys?: false} =
-               folding("""
-               def evolve(state, event), do: evolve(state, event, [])
-               defp evolve(state, _event, _keys), do: state
-               """).__decision__()
+      capture_io(:stderr, fn ->
+        assert %{evolve_keys?: false} =
+                 folding("""
+                 def evolve(state, event), do: evolve(state, event, [])
+                 defp evolve(state, _event, _keys), do: state
+                 """).__decision__()
 
-      assert %{evolve_keys?: true} =
-               folding("""
-               def evolve(state, event, _matched_keys), do: evolve(state, event)
-               defp evolve(state, _event), do: state
-               """).__decision__()
+        assert %{evolve_keys?: true} =
+                 folding("""
+                 def evolve(state, event, _matched_keys), do: evolve(state, event)
+                 defp evolve(state, _event), do: state
+                 """).__decision__()
 
-      assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
-        folding("defp evolve(state, _event), do: state")
-      end
+        assert_raise ArgumentError, ~r/defines neither `evolve\/2` nor `evolve\/3`/, fn ->
+          folding("defp evolve(state, _event), do: state")
+        end
+      end)
     end
 
     test "fails under the compiler too, where the module is not loaded yet" do

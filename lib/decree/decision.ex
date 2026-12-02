@@ -45,7 +45,8 @@ defmodule Decree.Decision do
     - `c:followup_query/3`, optional, names a second read that depends on what the first
       found: a list of items, `[]` to skip it, or `{:error, reason}`.
     - `c:initial_state/0` is the state a fold starts from.
-    - `c:evolve/2` folds one event into the state.
+    - `c:evolve/2` folds one event into the state, or `c:evolve/3` folds it with the keys of
+      the items that matched it. A decision defines exactly one of them: see "Item keys".
     - `c:admit/2`, optional, answers `:ok` or `{:error, reason}`.
     - `c:decide/2` answers what to append.
     - `c:command_window_ms/0` says how long a command match counts as this command's. See
@@ -69,8 +70,9 @@ defmodule Decree.Decision do
   item as finding this command's own earlier work, and sends a resend to `c:decide/2` to say
   what its first answer was: see "Replay safety". Its `:tags` must hold a `command_kind:` tag
   and a tag of the command's scope, the route's stream tag or one of `c:scope_tags/1`, or it
-  answers `{:error, :invalid_query}`. `:key` is a `Decree.Decision.Rule`'s, and a decision's
-  item naming it answers `{:error, :invalid_query}`.
+  answers `{:error, :invalid_query}`. `:key` is for a decision that folds with `c:evolve/3`
+  (see "Item keys"), as it is for a `Decree.Decision.Rule`. On a decision that folds with
+  `c:evolve/2` an item naming it answers `{:error, :invalid_query}`.
 
   **Lead with the narrowest tag.** An item's first tag is the one the index searches, and
   what a condition costs under the `$all` lock is that tag's hits after `after`. So a broad
@@ -79,6 +81,47 @@ defmodule Decree.Decision do
   A query that does not shrink over time counts against the same bound as any other:
   replay sets, ended episodes and anything else nothing evicts. Say so in a comment at the
   item, because such a query reaches `max_events` by being used, not by being wrong.
+
+  ## Item keys
+
+  A decision that defines `c:evolve/3` in place of `c:evolve/2` may key its items, as a
+  `Decree.Decision.Rule` does, and folds each event with the keys of the items that matched it:
+
+      def query(%Register{} = command, _tag_context) do
+        [
+          [types: ["Elixir.EmailClaimed"], tags: ["email:" <> command.digest], key: :email],
+          [types: ["Elixir.EmailClaimed"], tags: ["user:" <> command.user_id], key: :own]
+        ]
+      end
+
+      def evolve(%State{} = state, %EmailClaimed{} = event, matched_keys) do
+        if :email in matched_keys, do: %State{state | holder: event.user_id}, else: state
+      end
+
+  A key is any term, once in an item: a second answers `{:error, :invalid_query}`, with no
+  statement. An event comes with the keys of the decision's own items that matched it, each
+  once, in item order, the first read's before the follow-up's, and with `[]` when only
+  unkeyed items matched it: the `matched_keys` a rule gives `execute/2`. A `replay: true` item
+  may carry a key. A create's fact item and the framework's items carry none, and the fact
+  item shifts no keyed item's place.
+
+  A key is taken off its item before the read, so the store, the condition, the bounds, the
+  index check, the required tags, the digest comparison and telemetry never see it, and it may
+  name an id. `c:followup_query/3` gets the first read's events with no keys, and the items it
+  answers may carry keys.
+
+  Step 8 folds each new event, after preparing it, with the keys this dispatch's own items
+  from both reads give it: an item gives its key to a new event whose type it names and that
+  carries every one of its tags, as preparing derived them. So the state a dispatch returns,
+  `aggregate_state`, is what a read of the same items would fold once the batch landed. A
+  follow-up item that read would add is not run: a decision's returned state is never a fresh
+  dispatch. `Decree.Decision.Assertions` has neither items nor prepared tags, so it folds no
+  new event of such a decision (see "A decision on `evolve/3`" there).
+
+  A decision defines exactly one of `evolve/2` and `evolve/3` as a public function. The build
+  fails on both, on neither, and on an `evolve/3` whose keys have a default argument, which
+  defines `evolve/2` as well. A private function of either arity is a helper, and counts for
+  neither. A decision that folds with `c:evolve/2` keeps refusing a keyed item.
 
   ## What a dispatch does
 
@@ -112,8 +155,9 @@ defmodule Decree.Decision do
        decision with `activation:`, unless an event the activation item matched is at or
        below `after`, `{:error, :decision_not_activated}` (see "Activation").
     4. Keep the events the decision's own items matched. An event only a framework item
-       matched is not shown to `c:evolve/2`.
-    5. Decrypt the ones the decision lists, and fold them all with `c:evolve/2`.
+       matched is not shown to the fold.
+    5. Decrypt the ones the decision lists, and fold them all with `c:evolve/2`, or with
+       `c:evolve/3` and the keys of the items that matched each (see "Item keys").
     6. Call `c:admit/2`. Its error is the answer.
     7. Classify the command matches inside the window, with the database's stamps, in this
        order. None: go on to step 8. An event of another kind, or a scope tag no event
@@ -122,7 +166,9 @@ defmodule Decree.Decision do
     8. Call `c:decide/2`. On a replay its error or `:duplicate` is the answer, and events
        answer `{:error, :reused_command_id}`, with nothing appended. Otherwise apply the new
        events to the state and prepare them, per member, which takes their tags from the
-       plaintext and encrypts what they declare. Its error is the answer. Refuse a batch
+       plaintext and encrypts what they declare. Its error is the answer. A decision on
+       `c:evolve/3` applies them after preparing, each with the keys its items give it (see
+       "Item keys"). Refuse a batch
        lacking a scope tag, `{:error, :batch_lacks_scope_tag}`, and on a create a batch with
        no event of a declared type on the stream tag, `{:error, :batch_lacks_fact}`. Compare
        the digest kinds with the condition's items (see "Digest tags"), and refuse on a
@@ -223,7 +269,7 @@ defmodule Decree.Decision do
   and only for a match, and anything else answers `{:error, :invalid_command_window}`.
 
   A match is inside when the read's `read_at` less its stamp is under the window. Both are the
-  database's clock, never the host's, and the decision is the framework's: `c:evolve/2`,
+  database's clock, never the host's, and the decision is the framework's: the fold,
   `c:admit/2` and `c:decide/2` see no time. What a decision sees is the outcome. Inside, a
   resend never reaches `c:decide/2` unless a replay item selected it. Outside, the match is
   not classified at all, and shows up only if the decision's own items matched it.
@@ -361,7 +407,8 @@ defmodule Decree.Decision do
         @personal_fold [EmailClaimed]
       end
 
-  A listed event reaches `c:evolve/2` and `c:followup_query/3` with its body decrypted, and
+  A listed event reaches the fold, `c:evolve/2` or `c:evolve/3`, and `c:followup_query/3`
+  with its body decrypted, and
   an erased subject's field nil. Neither callback sees metadata, so that is not decrypted. An
   unlisted event reaches them as stored, envelopes included, so a decision that folds a value
   it never reads is not locked by one subject's lost key. A subject is looked up once in an
@@ -550,9 +597,16 @@ defmodule Decree.Decision do
   @callback initial_state() :: state()
 
   @doc """
-  Folds one event into the state.
+  Folds one event into the state. A decision defines this or `c:evolve/3`, and not both.
   """
   @callback evolve(state(), event()) :: state()
+
+  @doc """
+  Folds one event into the state, with the keys of the decision's own items that matched it:
+  each once, in item order, the first read's before the follow-up's, and `[]` for an event
+  only unkeyed items matched. A decision that defines it may key its items. See "Item keys".
+  """
+  @callback evolve(state(), event(), matched_keys :: [term()]) :: state()
 
   @doc """
   Whether the command may be asked at all. See "`admit/2`". Defaults to `:ok`.
@@ -582,7 +636,13 @@ defmodule Decree.Decision do
   """
   @callback index_families() :: %{String.t() => :digest | :plain}
 
-  @optional_callbacks followup_query: 3, admit: 2, scope_tags: 1, index_families: 0
+  # Neither fold is required by the behaviour: the build requires exactly one of them.
+  @optional_callbacks followup_query: 3,
+                      evolve: 2,
+                      evolve: 3,
+                      admit: 2,
+                      scope_tags: 1,
+                      index_families: 0
 
   @bounds [max_items: 16, max_probes: 48, max_events: 1_000, max_batch_events: 100]
   @options [:bound_reason, :create, :activation | Keyword.keys(@bounds)]
@@ -629,6 +689,7 @@ defmodule Decree.Decision do
     end
 
     followup_query? = Module.defines?(module, {:followup_query, 3}, :def)
+    evolve_keys? = evolve_keys!(module)
 
     quote do
       unquote(__index_families__(module))
@@ -639,9 +700,34 @@ defmodule Decree.Decision do
           create: @decree_decision_create,
           activation: @decree_decision_activation,
           followup_query?: unquote(followup_query?),
+          evolve_keys?: unquote(evolve_keys?),
           index_families: index_families()
         })
       end
+    end
+  end
+
+  # Exactly one public fold. A private function of either arity is a helper and counts for
+  # nothing, and `def evolve(state, event, keys \\ [])` defines both, so it is refused.
+  defp evolve_keys!(module) do
+    case {Module.defines?(module, {:evolve, 2}, :def),
+          Module.defines?(module, {:evolve, 3}, :def)} do
+      {true, false} ->
+        false
+
+      {false, true} ->
+        true
+
+      {true, true} ->
+        raise ArgumentError,
+              "#{inspect(module)} uses Decree.Decision and defines both `evolve/2` and " <>
+                "`evolve/3`: a decision folds with one of them (a default argument on " <>
+                "`evolve/3` defines `evolve/2` too)"
+
+      {false, false} ->
+        raise ArgumentError,
+              "#{inspect(module)} uses Decree.Decision and defines neither `evolve/2` nor " <>
+                "`evolve/3`: a decision folds what it reads with one of them"
     end
   end
 

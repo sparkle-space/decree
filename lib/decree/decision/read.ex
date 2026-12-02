@@ -5,8 +5,9 @@ defmodule Decree.Decision.Read do
   # the decision's own at 0..n-1, then the framework's, the command item first, then the
   # index item and any activation item, then read-only narrowing items, which are read and
   # never go in the condition. A second read's indexes are offset by the first read's item
-  # count. A rule's item may carry a key, which parsing takes off the item: `keys` holds it by
-  # the item's index, and nothing sent to the store or put in the condition carries one.
+  # count. A rule's item may carry a key, and so may the item of a decision that folds with
+  # `evolve/3`. Parsing takes it off the item: `keys` holds it by the item's index, and nothing
+  # sent to the store or put in the condition carries one.
   #
   # The struct is one read's layout. `Merged` is what the reads answered, together.
 
@@ -39,7 +40,7 @@ defmodule Decree.Decision.Read do
     # `activation` and `replay` are sets of merged item indexes. `first_commands` is the first
     # read's command matches. `tags` is both reads' tags of the positions a framework item
     # matched, each read answering its own: a tag row takes no update, so where both hold a
-    # position either copy will do. `keys` is the rule items' keys, by merged item index.
+    # position either copy will do. `keys` is the keyed items' keys, by merged item index.
     defstruct [
       :events,
       :after,
@@ -71,7 +72,8 @@ defmodule Decree.Decision.Read do
   def parse(items), do: parse(items, keys: false)
 
   @doc """
-  Checks items as `parse/1` does. With `keys: true`, a rule's, an item may also name `:key`,
+  Checks items as `parse/1` does. With `keys: true`, a rule's or those of a decision folding
+  with `evolve/3`, an item may also name `:key`,
   any term, once: the store never sees it, so a repeat is refused here. The parsed item has it
   taken off, and `key` holds it.
   """
@@ -235,6 +237,33 @@ defmodule Decree.Decision.Read do
   @spec condition_items([%__MODULE__{}]) :: [keyword() | map()]
   def condition_items([%__MODULE__{framework: framework} | _reads] = reads) do
     Enum.flat_map(reads, & &1.own) ++ framework
+  end
+
+  @doc """
+  The condition's own items that carry a key, with it, in the condition's order: the first
+  read's, then the follow-up's. The framework's items carry none.
+  """
+  @spec condition_keys([%__MODULE__{}]) :: [{keyword() | map(), term()}]
+  def condition_keys(reads) do
+    for %__MODULE__{own: own, keys: keys} <- reads,
+        {item, index} <- Enum.with_index(own),
+        {:ok, key} <- [Map.fetch(keys, index)],
+        do: {item, key}
+  end
+
+  @doc """
+  The keys of the keyed items matching an event of `type` carrying `tags`, each once, in
+  item order, as `matched_keys/2` answers them for a read: an item matches when it names the
+  type and the event carries every one of its tags.
+  """
+  @spec keys_matching([{keyword() | map(), term()}], String.t(), [String.t()]) :: [term()]
+  def keys_matching(keyed_items, type, tags) do
+    keyed_items
+    |> Enum.filter(fn {item, _key} ->
+      type in item_types(item) and Enum.all?(item_tags(item), &(&1 in tags))
+    end)
+    |> Enum.map(fn {_item, key} -> key end)
+    |> Enum.uniq()
   end
 
   @doc """

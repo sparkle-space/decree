@@ -4,6 +4,19 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+New public API in `Decree.Decision`, so the next release is a minor. Nothing is removed or changed: a decision on `evolve/2` compiles and answers as before, and no store schema changes.
+
+- **A decision may key its items, and fold with the keys.** A decision that defines `evolve(state, event, matched_keys)` in place of `evolve/2` may give its items a `key:`, as a `Decree.Decision.Rule` does. Each event it folds comes with the keys of its own items that matched it, each once, in item order, the first read's before the follow-up's, and `[]` when only unkeyed items matched: the `matched_keys` a rule gives `execute/2`. A key never reaches the store, the condition, the bounds, the index check, the required tags, the digest comparison or telemetry. A decision on `evolve/2` still refuses a keyed item with `{:error, :invalid_query}`, as 0.4.0 says.
+  - A decision defines exactly one of the two as a public function: the build fails on both, on neither, and on an `evolve/3` with a default argument, which defines both. `__decision__/0` says which, as `evolve_keys?`.
+  - A `replay: true` item may carry a key. A create's fact item and the framework's items carry none. `followup_query/3` still gets its events with no keys, and the items it answers may carry them.
+  - The state a dispatch returns, `aggregate_state`, folds each new event with the keys this dispatch's items give it, matched on its type and the tags preparing derived: what a read of the same items would fold once the batch landed.
+  - `Decree.Decision.Assertions` takes each given event of such a decision as `{event, keys}` and raises an `ArgumentError` on a bare one, and on `{event, keys}` given to a decision on `evolve/2`. With no items and no prepared tags it folds no new event of such a decision: `returning: :aggregate_state` raises an `ArgumentError`, and `assert_decides/5` answers `:ok`.
+- **A `Decree.Decision.Rule` that defines `evolve/3` fails the build,** as one defining `evolve/2` does.
+
+### Upgrading from 0.4.x
+
+Nothing is required. To key a decision's items, replace its `evolve/2` with `evolve/3` and add `key:` to the items whose matches the fold has to tell apart (`Decree.Query.key/2` builds one). Its `Decree.Decision.Assertions` tests then give each event as `{event, keys}`, and check the state a dispatch returns rather than `returning: :aggregate_state`.
+
 ## 0.5.0 (2026-12-02)
 
 New public API: query subscriptions, a store migration and a handler option. Nothing is removed and every default is unchanged: an application on 0.4.x that does not opt in runs as before (sparkle-space/sparklespace#9636).

@@ -57,9 +57,10 @@ defmodule Decree.Decision.Rule do
   several times for one dispatch, so they must have no side effects. They run in the aggregate's
   process and hold up its mailbox, as a rebuild does.
 
-  The build fails on anything a rule does not have: `evolve/2`, `decide/2`, `admit/2`,
-  `scope_tags/1`, `initial_state/0`, `command_window_ms/0`, `handle/2`, `create:` and
-  `activation:`.
+  The build fails on anything a rule does not have: `evolve/2`, `evolve/3`, `decide/2`,
+  `admit/2`, `scope_tags/1`, `initial_state/0`, `command_window_ms/0`, `handle/2`, `create:` and
+  `activation:`. A rule's keys reach `execute/2` in `matched_keys`, never a fold of the rule's
+  own.
 
   ## What a dispatch does
 
@@ -330,6 +331,7 @@ defmodule Decree.Decision.Rule do
 
   @refused [
     evolve: 2,
+    evolve: 3,
     decide: 2,
     admit: 2,
     scope_tags: 1,
