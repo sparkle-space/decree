@@ -61,6 +61,12 @@ defmodule Decree.Event.EventHandlerHandledTypesTest do
     def handle(%_{}, _metadata), do: :ok
   end
 
+  defmodule Headless do
+    @moduledoc false
+
+    use Decree.Event.Handler, application: Decree.DefaultApp, name: __MODULE__
+  end
+
   setup do
     Process.register(self(), @sink)
 
@@ -111,6 +117,16 @@ defmodule Decree.Event.EventHandlerHandledTypesTest do
 
       assert error.message =~ inspect(OpenHandler)
       assert error.message =~ "handled types"
+    end
+
+    test "cannot be started when its heads name no event" do
+      error =
+        assert_raise ArgumentError, fn ->
+          Headless.start_link(subscribe_to: :handled_types)
+        end
+
+      assert error.message =~ inspect(Headless)
+      assert error.message =~ "names no event"
     end
   end
 

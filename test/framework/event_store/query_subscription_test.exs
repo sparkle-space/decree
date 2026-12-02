@@ -121,6 +121,8 @@ defmodule Decree.EventStore.QuerySubscriptionTest do
             [[types: [:not_a_string]]],
             [[types: type]],
             [:not_an_item],
+            # One item, not wrapped in the list of items a source takes.
+            Query.types([A]),
             :not_a_list
           ] do
         assert {:error, :invalid_query} =
