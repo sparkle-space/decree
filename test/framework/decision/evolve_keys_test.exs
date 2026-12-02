@@ -95,7 +95,8 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedRaisingDecision do
 
   # A decision folding with `evolve/3` that does not use `Decree.PersonalFields.Aggregate`. Its
   # fold raises on a `Claimed` noted "raise" and has no clause for one noted "no clause", the
-  # keys among a clause error's arguments. `admit/2` and `decide/2` do what the script says.
+  # keys among a clause error's arguments. `followup_query/3`, `admit/2` and `decide/2` do what
+  # the script says.
   use Decree.Decision, create: false
 
   alias Decree.DecisionFixtures.Claimed
@@ -103,6 +104,13 @@ defmodule Decree.Decision.EvolveKeysTest.KeyedRaisingDecision do
   def command_window_ms, do: Decree.DecisionFixtures.command_window_ms()
 
   def query(command, tag_context), do: command.script.query.(command, tag_context)
+
+  def followup_query(command, tag_context, business_events) do
+    case command.script do
+      %{followup: followup} -> followup.(command, tag_context, business_events)
+      _script -> []
+    end
+  end
 
   def initial_state, do: []
 
@@ -700,6 +708,23 @@ defmodule Decree.Decision.EvolveKeysTest do
 
     test "from `decide/2` is reduced", %{secret: secret} do
       assert_reduced(refusing_command(secret, decide: &taken/2), secret)
+    end
+
+    # `followup_query/3` sees no keys, so its reason carries the secret from the closure.
+    test "from `followup_query/3` is reduced", %{secret: secret} do
+      followup = fn _command, _context, _events -> {:error, {:taken, secret}} end
+
+      assert_reduced(refusing_command(secret, followup: followup), secret)
+    end
+
+    test "keeps an atom reason from `followup_query/3` as it is", %{secret: secret} do
+      followup = fn _command, _context, _events -> {:error, :email_already_registered} end
+
+      assert {:error, :email_already_registered} =
+               KeyedApp.dispatch(refusing_command(secret, followup: followup))
+
+      assert_received {:middleware, :after_failure, %Pipeline{} = pipeline}
+      assert {:error, :email_already_registered} = pipeline.response
     end
 
     test "keeps an atom reason as it is", %{secret: secret} do
