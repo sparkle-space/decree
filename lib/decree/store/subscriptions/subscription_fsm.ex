@@ -1964,6 +1964,17 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     end
   end
 
+  # A query subscription selects only the events of its types, then as its selector does
+  # (sparkle-space/sparklespace#9636). Its catch-up read returns only those, so this filters
+  # the publisher's batches while subscribed; an event of another type is filtered as a
+  # selector filters it, acknowledged so the checkpoint passes it.
+  defp selected?(
+         %RecordedEvent{event_type: type} = event,
+         %SubscriptionState{query: types} = data
+       )
+       when is_list(types),
+       do: type in types and selected?(event, %SubscriptionState{data | query: nil})
+
   defp selected?(event, %SubscriptionState{selector: selector}) when is_function(selector, 1),
     do: selector.(event)
 
