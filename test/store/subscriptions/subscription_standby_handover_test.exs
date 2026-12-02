@@ -73,6 +73,33 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
 
       assert_receive {:standby, {:subscribed, ^standby}}, @handover
     end
+
+    # A pod's shutdown stops its event store as a whole: the store's supervisor stops its
+    # subscriptions, then the lock process. The owner's release must be announced whether
+    # the lock process handles the subscription's `:DOWN` before it is stopped or not, so
+    # the stop is repeated: a race lost one time in three is lost in one of ten.
+    test "hands it over when the owner's whole instance stops" do
+      for round <- 1..10 do
+        owner_store = :"owner_store_#{round}"
+        name = UUID.uuid4()
+
+        start_supervised!({TestEventStore, name: owner_store, schema: "public"}, id: owner_store)
+        wait_for_lock_pool(owner_store)
+
+        owner_subscriber = forwarder(:owner)
+        owner = subscribe(owner_store, name, owner_subscriber)
+        assert_receive {:owner, {:subscribed, ^owner}}
+
+        standby = subscribe(@standby, name, forwarder(:standby))
+        assert_refused(standby)
+
+        :ok = stop_supervised(owner_store)
+
+        assert_receive {:standby, {:subscribed, ^standby}},
+                       @handover,
+                       "round #{round}: the standby was not subscribed within #{@handover} ms"
+      end
+    end
   end
 
   describe "the announcement" do
