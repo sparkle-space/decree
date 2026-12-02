@@ -20,8 +20,7 @@
   so the subscription can hold before a type its instance does not know, though its query
   does not name it. In the same statement, so the same snapshot, as the rows: a catalog read
   in a separate statement would miss a type first appended between the two, and the read
-  would pass it (the design's section 3.3). An outside row has a position and a type and no
-  event.
+  would pass it. An outside row has a position and a type and no event.
 --%>
 WITH RECURSIVE head AS MATERIALIZED (
   SELECT stream_version AS position

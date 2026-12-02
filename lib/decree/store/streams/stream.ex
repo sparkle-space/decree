@@ -137,8 +137,8 @@ defmodule Decree.Store.Streams.Stream do
   #
   # It also answers `bound`, the position the read scanned to: one below the event it holds
   # before, whether the catalog's `p` or a row of its own types it could not deserialize
-  # (the design's docs-QA F1: a bound past such a row would be checkpointed by the hold, and
-  # the row and those after it never delivered); else the last row's position when `count`
+  # (a bound past such a row would be checkpointed by the hold, and the row and those after
+  # it never delivered); else the last row's position when `count`
   # cut the rows; else `$all`'s head, read in the same snapshot. Every event above
   # `after_position` and at or below `bound` is a row or of a type the subscription does not
   # consume (sparkle-space/sparklespace#9636).
