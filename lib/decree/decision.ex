@@ -126,7 +126,10 @@ defmodule Decree.Decision do
   warning, and its first fold raises `UndefinedFunctionError`. A private function of either
   arity is a helper, and counts for neither. A decision that folds with `c:evolve/2` keeps
   refusing a keyed item. Both the fold and the warnings go by the module as it is built, so a
-  fold another `use`'s `@before_compile` defines counts as one written in the module.
+  fold another `use`'s `@before_compile` defines counts as one written in the module. So do a
+  `c:followup_query/3`, whose second read runs, and a `c:command_window_ms/0` such a hook
+  defines. A `handle/2` or a `Decree.Event.Handler` it adds builds with a warning, where one
+  written in the module fails the build.
 
   ## What a dispatch does
 
@@ -665,6 +668,7 @@ defmodule Decree.Decision do
     quote bind_quoted: [opts: opts] do
       @behaviour Decree.Decision
       @before_compile Decree.Decision
+      @after_compile {Decree.Decision, :__check_build__}
       @after_compile Decree.Decision
       @after_compile {Decree.Decision, :__check_fold__}
 
@@ -692,14 +696,6 @@ defmodule Decree.Decision do
               "to no event, so it may not define `handle/2` or declare Decree.Event.Handler"
     end
 
-    if not Module.defines?(module, {:command_window_ms, 0}, :def) do
-      raise ArgumentError,
-            "#{inspect(module)} uses Decree.Decision and does not define " <>
-              "`command_window_ms/0`: decree has no default for it"
-    end
-
-    followup_query? = Module.defines?(module, {:followup_query, 3}, :def)
-
     quote do
       unquote(__index_families__(module))
 
@@ -708,7 +704,7 @@ defmodule Decree.Decision do
         Map.merge(@decree_decision_bounds, %{
           create: @decree_decision_create,
           activation: @decree_decision_activation,
-          followup_query?: unquote(followup_query?),
+          followup_query?: Decree.Decision.__followup_query__(__MODULE__),
           evolve_keys?: Decree.Decision.__evolve_keys__(__MODULE__),
           index_families: index_families()
         })
@@ -723,6 +719,36 @@ defmodule Decree.Decision do
   @doc false
   def __evolve_keys__(module) do
     function_exported?(module, :evolve, 3) and not function_exported?(module, :evolve, 2)
+  end
+
+  # Whether a decision or a rule has a second read, read as the fold is, so a later
+  # `@before_compile`'s `followup_query/3` runs: a value baked in by decree's own hook would
+  # say no, and the dispatch would skip it.
+  @doc false
+  def __followup_query__(module), do: function_exported?(module, :followup_query, 3)
+
+  # The checks on the final module, every `@before_compile` run. A missing
+  # `command_window_ms/0` fails the build, as it did from decree's own hook, and one a later
+  # hook defines now counts. A `handle/2` or `Decree.Event.Handler` decree's own hook sees has
+  # raised there; one only a later hook adds built before this check read the final module, so
+  # it warns.
+  @doc false
+  def __check_build__(%Macro.Env{module: module} = env, _bytecode) do
+    if not Module.defines?(module, {:command_window_ms, 0}, :def) do
+      raise ArgumentError,
+            "#{inspect(module)} uses Decree.Decision and does not define " <>
+              "`command_window_ms/0`: decree has no default for it"
+    end
+
+    if Module.defines?(module, {:handle, 2}) or
+         Decree.Event.Handler in Module.get_attribute(module, :behaviour, []) do
+      IO.warn(
+        "#{inspect(module)} uses Decree.Decision and handles events in a later `use`'s " <>
+          "`@before_compile`: a decision reacts to no event, so it may not define `handle/2` " <>
+          "or declare Decree.Event.Handler",
+        Macro.Env.stacktrace(env)
+      )
+    end
   end
 
   # The warnings on the final module, every `@before_compile` run, which an `@after_compile`
