@@ -1285,12 +1285,14 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
   end
 
   # The next message the publisher sent the test process with a batch of `stream_uuid` that
-  # starts at `first_event_number`, of whatever shape the publisher sends it in. Other
-  # messages stay in the mailbox.
+  # starts at `first_event_number`, of whatever shape the publisher sends it in: bare
+  # (`{:events, events}`) or tagged with its stream id (`{:stream_batch, events, stream_id}`),
+  # sparkle-space/sparklespace#9811. Other messages stay in the mailbox.
   defp await_published(stream_uuid, first_event_number) do
     receive do
       message
-      when is_tuple(message) and tuple_size(message) >= 2 and elem(message, 0) == :events and
+      when is_tuple(message) and tuple_size(message) >= 2 and
+             elem(message, 0) in [:events, :stream_batch] and
              is_list(elem(message, 1)) and elem(message, 1) != [] and
              :erlang.map_get(:stream_uuid, hd(elem(message, 1))) == stream_uuid and
              :erlang.map_get(:event_number, hd(elem(message, 1))) == first_event_number ->
@@ -1311,7 +1313,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
 
     receive do
       message
-      when is_tuple(message) and tuple_size(message) >= 2 and elem(message, 0) == :events and
+      when is_tuple(message) and tuple_size(message) >= 2 and
+             elem(message, 0) in [:events, :stream_batch] and
              is_list(elem(message, 1)) and elem(message, 1) != [] and
              :erlang.map_get(:stream_uuid, hd(elem(message, 1))) == stream_uuid and
              :erlang.map_get(:event_number, hd(elem(message, 1))) == number and
@@ -1327,12 +1330,14 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
   end
 
   # The next position notice the publisher sent the test process for `event_number`, of
-  # whatever shape the publisher sends it in.
+  # whatever shape the publisher sends it in: bare (`{:events_pending, n}`) or tagged with
+  # its stream id (`{:stream_pending, n, stream_id}`), sparkle-space/sparklespace#9811.
   defp await_published_pending(event_number) do
     receive do
       message
       when is_tuple(message) and tuple_size(message) >= 2 and
-             elem(message, 0) == :events_pending and elem(message, 1) == event_number ->
+             elem(message, 0) in [:events_pending, :stream_pending] and
+             elem(message, 1) == event_number ->
         message
     after
       5_000 -> flunk("no published position notice for event #{event_number} within 5s")
