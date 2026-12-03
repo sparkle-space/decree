@@ -305,7 +305,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
       {:ok, standby} =
         subscribe(:retry_standby, subscription_name, @pending_interval, concurrency_limit: 2)
 
-      {ref, _due_at, _token} = timer = subscribe_timer(standby)
+      {ref, _due_at, token} = timer = subscribe_timer(standby)
 
       # The lock is freed with no announcement reaching the standby, as when its holder
       # crashes or loses its session. Since sparkle-space/sparklespace#9037 a release
@@ -318,13 +318,12 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
 
       Wait.until(@soon, fn -> assert advisory_locks(conn) == 0 end)
 
-      assert subscribe_timer(standby) == timer
+      # Tracing starts before the check below, so the parked timer's message is seen
+      # either way: one enqueued before tracing is handled ahead of the check's request
+      # and clears the slot, failing the check, and one enqueued after is traced.
+      trace(standby)
 
-      # The parked timer must still be well short of firing when the subscriber connects,
-      # or it could subscribe the standby itself and the cancel below would prove nothing.
-      # An expired timer reads `false`, which compares above any integer.
-      remaining = Process.read_timer(ref)
-      assert is_integer(remaining) and remaining >= 1_000
+      assert subscribe_timer(standby) == timer
 
       # A second subscriber connects, and its attempt at once takes the lock.
       subscriber = spawn_link(fn -> Process.sleep(:infinity) end)
@@ -341,7 +340,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
       assert subscribe_timer(standby) == nil
       assert Process.read_timer(ref) == false
 
-      trace(standby)
+      # The parked timer's message never arrived, so the connect cancelled it before it
+      # fired and the lock was taken by the subscriber's attempt, not by the timer.
+      refute_received_message(standby, {:subscribe_to_stream, token})
 
       %SubscriptionState{lock_ref: lock_ref} = data(standby)
 
@@ -621,6 +622,15 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
     assert_receive {:trace_delivered, ^subscription, ^delivered}
 
     refute_received {:trace, ^subscription, :call, {SubscriptionFsm, :subscribe, _args}}
+  end
+
+  # `:erlang.trace_delivered/1` is the barrier that any message traced so far has arrived.
+  defp refute_received_message(subscription, message) do
+    delivered = :erlang.trace_delivered(subscription)
+
+    assert_receive {:trace_delivered, ^subscription, ^delivered}
+
+    refute_received {:trace_ts, ^subscription, :receive, ^message, _at}
   end
 
   defp to_ms(native), do: System.convert_time_unit(native, :native, :millisecond)
