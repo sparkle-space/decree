@@ -792,6 +792,303 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
     end
   end
 
+  # A stream subscription that subscribed before its stream existed knows no `stream_id`. The
+  # publisher reads a batch by the stream's id when it is notified, and broadcasts it after:
+  # the batch of a stream hard deleted in between still arrives, and the subscription cannot
+  # tell it from the stream's first batch. It must deliver only the stream as it is now: after
+  # a hard delete and a recreate, the recreated events once each, with its row at the recreated
+  # stream's position (sparkle-space/sparklespace#9657).
+  #
+  # Driven through `SubscriptionFsm` directly, each batch notified by hand as the publisher
+  # would send it, and every other signal as `Subscription` sends it (`pump/2`). The test
+  # process is also subscribed to the publisher's broadcasts; only the forwarder's tagged
+  # messages are read.
+  describe "case 15: a stream subscription that learns its stream's id after a hard delete" do
+    setup do
+      wait_for_lock_pool(TestEventStore)
+
+      :ok
+    end
+
+    test "(a) the deleted stream's batch arrives after the hard delete", context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      :ok = hard_delete(conn, schema, stream_uuid)
+
+      {fsm, received} = fsm |> SubscriptionFsm.notify_events(deleted) |> deliver(subscriber)
+
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15a")
+    end
+
+    test "(b) the deleted stream's batch arrives after the hard delete and the recreate",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, received} = fsm |> SubscriptionFsm.notify_events(deleted) |> deliver(subscriber)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15b")
+    end
+
+    test "(c1) the deleted stream's batch arrives before the first catch-up read, which runs " <>
+           "after the hard delete",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribing(context)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      fsm = SubscriptionFsm.notify_events(fsm, deleted)
+      :ok = hard_delete(conn, schema, stream_uuid)
+
+      {fsm, received} = deliver(fsm, subscriber)
+
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15c1")
+    end
+
+    test "(c2) the deleted stream's batch arrives before the first catch-up read, which runs " <>
+           "after the hard delete and the recreate",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribing(context)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      fsm = SubscriptionFsm.notify_events(fsm, deleted)
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, received} = deliver(fsm, subscriber)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15c2")
+    end
+
+    # A head check between the recreate and the deleted stream's batch reads the recreated
+    # stream's id, with none of its events.
+    test "(d) a head check reads the recreated stream before the deleted stream's batch " <>
+           "arrives",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, received} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(deleted) |> deliver(subscriber)
+      {fsm, later} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(
+        context,
+        fsm,
+        received ++ more ++ later ++ late,
+        recreated,
+        "case 15d"
+      )
+    end
+
+    # A subscription that knew its stream's id follows it after a hard delete, and knows no id
+    # again until its catch-up read; a batch of the deleted stream is still on its way.
+    test "(e) the deleted stream's batch arrives after the subscription followed the stream",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+
+      {fsm, subscriber} = subscribing(context)
+      {fsm, first} = deliver(fsm, subscriber)
+
+      assert numbers(first) == [1, 2, 3],
+             "case 15e: expected the first events [1, 2, 3], received " <>
+               "#{inspect(numbers(first))}; " <> describe_fsm(context, fsm)
+
+      deleted = append_and_read(stream_uuid, 3, EventFactory.create_events(3, 3), 4)
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      # The head check finds another stream and follows it; the catch-up read it asks for runs
+      # after the deleted stream's batch.
+      fsm = SubscriptionFsm.check_head(fsm)
+      fsm = SubscriptionFsm.notify_events(fsm, deleted)
+
+      {fsm, received} = deliver(fsm, subscriber)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15e")
+    end
+
+    test "(control) a stream created after subscribe, with no hard delete, delivers each " <>
+           "event once",
+         context do
+      %{stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      first = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      {fsm, received} = fsm |> SubscriptionFsm.notify_events(first) |> deliver(subscriber)
+
+      next = append_and_read(stream_uuid, 3, EventFactory.create_events(2, 3), 4)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(next) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(
+        context,
+        fsm,
+        received ++ more ++ late,
+        first ++ next,
+        "case 15 control"
+      )
+    end
+  end
+
+  # A subscription FSM to the context's stream, with a forwarder subscriber: subscribed
+  # (`request_catch_up`), before its first catch-up read.
+  defp subscribing(context) do
+    %{conn: conn, schema: schema, serializer: serializer} = context
+    %{stream_uuid: stream_uuid, subscription_name: name} = context
+
+    subscriber = forwarder(:fsm)
+
+    fsm =
+      stream_uuid
+      |> SubscriptionFsm.new(name,
+        conn: conn,
+        event_store: TestEventStore,
+        schema: schema,
+        serializer: serializer,
+        buffer_size: 10
+      )
+      |> SubscriptionFsm.connect_subscriber(subscriber, [])
+      |> SubscriptionFsm.subscribe()
+
+    assert %SubscriptionFsm{state: :request_catch_up} = fsm
+
+    {fsm, subscriber}
+  end
+
+  # As `subscribing/1`, to a stream that does not exist, caught up: `subscribed`, knowing no
+  # stream id.
+  defp subscribed_without_stream(context) do
+    {fsm, subscriber} = subscribing(context)
+    fsm = pump(fsm)
+
+    assert %SubscriptionFsm{state: :subscribed, data: %SubscriptionState{stream_id: nil}} = fsm,
+           "case 15 setup: expected to be subscribed with no stream id; " <>
+             describe_fsm(context, fsm)
+
+    {fsm, subscriber}
+  end
+
+  # Appends `events` and reads them back from `from_version`, as the publisher reads them.
+  defp append_and_read(stream_uuid, expected_version, events, from_version \\ 0) do
+    :ok = EventStore.append_to_stream(stream_uuid, expected_version, events)
+    {:ok, recorded} = EventStore.read_stream_forward(stream_uuid, from_version)
+
+    recorded
+  end
+
+  # What `Subscription` does after every event: the `hold` and `check_stream` checks, then
+  # the catch-up read a `request_catch_up` state asks for, at most `reads` times. Answers the
+  # FSM where it stopped, never raising, so a catch-up that never ends shows in its state.
+  defp pump(fsm, reads \\ 10) do
+    fsm = fsm |> SubscriptionFsm.hold() |> SubscriptionFsm.check_stream()
+
+    case fsm do
+      %SubscriptionFsm{state: :request_catch_up} when reads > 0 ->
+        fsm |> SubscriptionFsm.catch_up() |> pump(reads - 1)
+
+      %SubscriptionFsm{} = fsm ->
+        fsm
+    end
+  end
+
+  # Pumps `fsm`, then acknowledges every batch the subscriber is sent (whatever it is, so a
+  # wrong event's checkpoint shows in the row) until none arrives. Answers the FSM and the
+  # events the subscriber received.
+  defp deliver(fsm, subscriber, acc \\ []) do
+    fsm = pump(fsm)
+
+    receive do
+      {:fsm, {:events, events}} ->
+        %RecordedEvent{event_number: last} = List.last(events)
+
+        fsm |> ack(last, subscriber) |> deliver(subscriber, acc ++ events)
+    after
+      200 -> {fsm, acc}
+    end
+  end
+
+  # Two head checks, as the timer sends them, delivering whatever they lead to.
+  defp head_checks(fsm, subscriber) do
+    {fsm, first} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
+    {fsm, second} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
+
+    {fsm, first ++ second}
+  end
+
+  defp assert_only_recreated(context, fsm, received, expected, label) do
+    count = length(expected)
+
+    assert numbers(received) == Enum.to_list(1..count) and data(received) == data(expected),
+           "#{label}: expected only the events #{inspect(numbers(expected))} with data " <>
+             "#{inspect(data(expected))}, received #{inspect(numbers(received))} with data " <>
+             "#{inspect(data(received))}; " <> describe_fsm(context, fsm)
+
+    assert match?(
+             %SubscriptionFsm{
+               state: :subscribed,
+               data: %SubscriptionState{
+                 last_received: ^count,
+                 last_sent: ^count,
+                 last_ack: ^count
+               }
+             },
+             fsm
+           ),
+           "#{label}: expected to settle in `subscribed` at #{count}; " <>
+             describe_fsm(context, fsm)
+
+    %{conn: conn, schema: schema, stream_uuid: stream_uuid, subscription_name: name} = context
+
+    assert match?(%Storage.Subscription{last_seen: ^count}, row(conn, schema, stream_uuid, name)),
+           "#{label}: expected the row at #{count}; " <> describe_fsm(context, fsm)
+  end
+
+  defp describe_fsm(context, %SubscriptionFsm{state: state, data: data}) do
+    %{conn: conn, schema: schema, stream_uuid: stream_uuid, subscription_name: name} = context
+    %Storage.Subscription{last_seen: last_seen} = row(conn, schema, stream_uuid, name)
+
+    cursor = Map.take(data, [:last_received, :last_sent, :last_ack, :stream_id])
+
+    "state #{inspect(state)}, cursor #{inspect(cursor)}, row last_seen #{inspect(last_seen)}"
+  end
+
   # Appends `events` with the store's notification trigger off for the transaction
   # (`session_replication_role = replica`), so no subscription is woken by it: a lost wake-up.
   defp append_unnotified(postgrex_config, stream_uuid, expected_version, events) do
