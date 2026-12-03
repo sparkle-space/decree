@@ -943,6 +943,29 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
       assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15e")
     end
 
+    # A subscription that lost its lock before it knew its stream's id takes the deleted
+    # stream's batch while parked, then subscribes again after the recreate.
+    test "(f) the deleted stream's batch arrives while the lock is lost, before the id is known",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      %SubscriptionFsm{data: %SubscriptionState{lock_ref: lock_ref}} = fsm
+      fsm = SubscriptionFsm.disconnect(fsm, lock_ref)
+
+      deleted = append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      fsm = SubscriptionFsm.notify_events(fsm, deleted)
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+
+      {fsm, received} = fsm |> SubscriptionFsm.subscribe() |> deliver(subscriber)
+      {fsm, more} = fsm |> SubscriptionFsm.notify_events(recreated) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15f")
+    end
+
     test "(control) a stream created after subscribe, with no hard delete, delivers each " <>
            "event once",
          context do
