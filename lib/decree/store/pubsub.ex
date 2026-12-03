@@ -97,10 +97,11 @@ defmodule Decree.Store.PubSub do
       else: send(pid, {:events, events})
   end
 
-  # A position notice from the publisher: the events of this batch from `event_number` on
-  # were not broadcast, as the first is of a type this instance does not know. Only a
-  # subscription process registers for it (`notices: true`); every other subscriber sees the
-  # events before it, and a later batch's events still, so it checks continuity itself.
+  # A position notice broadcast without a `stream_id` (the publisher's own carries one, as
+  # `{:stream_pending, ...}` below): the events of its batch from `event_number` on were not
+  # broadcast, as the first is of a type this instance does not know. Only a subscription
+  # process registers for it (`notices: true`); every other subscriber sees the events before
+  # it, and a later batch's events still, so it checks continuity itself.
   defp notify_subscriber(pid, {:events_pending, _event_number} = message, opts) do
     if Keyword.get(opts, :notices, false), do: send(pid, message)
   end
