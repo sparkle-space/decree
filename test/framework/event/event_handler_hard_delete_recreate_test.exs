@@ -66,7 +66,7 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
       name: __MODULE__,
       subscribe_to: "recreated-buffering",
       batch_size: 10,
-      batch_timeout: 1_500,
+      batch_timeout: 60_000,
       personal_fields: :opaque
 
     def handle_batch([{%Marked{reply_to: reply_to}, _metadata} | _rest] = events) do
@@ -121,8 +121,10 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
     # The deleted stream's events are still in the handler's batch buffer when the stream is
     # recreated: they are dropped unhandled, as a lost lock drops them, and the recreated
-    # events are handled. The hard delete waits until the handler has buffered them, well
-    # inside the batch timeout.
+    # events are handled. The test controls the interleaving, not the clock: the batch timeout
+    # is far longer than the test, so its timer never fires; the hard delete waits until the
+    # handler has buffered 1-3, and the test sends `:flush_batch_timeout` itself once the
+    # buffer holds exactly the recreated events, driving the real timeout flush.
     test "batching with a batch timeout, drops the deleted stream's buffered events" do
       handler = start_supervised!(BufferingHandler)
       stream = "recreated-buffering"
@@ -135,7 +137,14 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
       hard_delete_and_recreate(stream, [101, 102])
 
-      got = handled(BufferingHandler, 2, 5_000)
+      Wait.until(5_000, fn ->
+        assert %{batch_buffer: buffer} = :sys.get_state(handler)
+        assert Enum.map(buffer, & &1.data.marker) == [101, 102]
+      end)
+
+      send(handler, :flush_batch_timeout)
+
+      got = handled(BufferingHandler, 2)
 
       assert got == [101, 102],
              "batch_timeout: expected only the recreated events [101, 102] to be handled, " <>

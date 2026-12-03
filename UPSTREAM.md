@@ -104,7 +104,7 @@ Changes to the upstream code that are not defect fixes.
 
 ## Test changes
 
-Upstream tests decree changed because they depended on load or timing. sparkle-space/sparklespace#7591.
+Upstream tests decree changed because they depended on load or timing (sparkle-space/sparklespace#7591), or because a carried fix changed the behaviour they set up (each row names its fix).
 
 | Test | Upstream file | Change |
 |---|---|---|
