@@ -63,8 +63,8 @@ defmodule Decree.Store.Notifications.Publisher do
     events
     |> Stream.map(&read_events(&1, state))
     |> Stream.reject(&is_nil/1)
-    |> Enum.each(fn {stream_uuid, batch, pending} ->
-      broadcast(event_store, stream_uuid, batch, pending)
+    |> Enum.each(fn {stream_uuid, stream_id, batch, pending} ->
+      broadcast(event_store, stream_uuid, stream_id, batch, pending)
     end)
 
     {:noreply, [], state}
@@ -75,6 +75,15 @@ defmodule Decree.Store.Notifications.Publisher do
   # and the subscription processes are sent a position notice for it (see `PubSub`), so they
   # read on and hold before it. Nothing in that cut raises, so the notifications tree is not
   # restarted; the one deliberate raise is a type provider's crash, below.
+  #
+  # The batch and its position notice carry the `stream_id` the range was read by
+  # (`Notification.stream_id`). A hard delete and a recreate under the same uuid can come
+  # between the read and a subscription's handling of the batch; the id tells the deleted
+  # stream's batch from the recreated stream's (sparkle-space/sparklespace#9811). They are
+  # broadcast as `{:stream_batch, events, stream_id}` and
+  # `{:stream_pending, event_number, stream_id}`, and `PubSub` sends them so only to a stream
+  # subscription's process, which registers for them; every other subscriber is sent
+  # `{:events, events}` and, with notices, `{:events_pending, event_number}`, as before.
   #
   # The cut holds within the notification only: a later notification's events are broadcast
   # as usual. A subscription process sees the gap (it expects `last_received + 1`) and reads
@@ -151,7 +160,7 @@ defmodule Decree.Store.Notifications.Publisher do
       {:ok, events} ->
         {deserialized_events, pending} = deserialize(events, stream_uuid, serializer, [])
 
-        {stream_uuid, deserialized_events, pending}
+        {stream_uuid, stream_id, deserialized_events, pending}
 
       {:error, error} ->
         failed_to_read(error)
@@ -222,8 +231,9 @@ defmodule Decree.Store.Notifications.Publisher do
     nil
   end
 
-  defp broadcast(event_store, stream_uuid, events, pending) do
-    if events != [], do: PubSub.broadcast(event_store, stream_uuid, {:events, events})
+  defp broadcast(event_store, stream_uuid, stream_id, events, pending) do
+    if events != [],
+      do: PubSub.broadcast(event_store, stream_uuid, {:stream_batch, events, stream_id})
 
     case pending do
       nil ->
@@ -235,7 +245,7 @@ defmodule Decree.Store.Notifications.Publisher do
             "#{event_number}: its type #{inspect(event_type)} is not known to this instance"
         )
 
-        PubSub.broadcast(event_store, stream_uuid, {:events_pending, event_number})
+        PubSub.broadcast(event_store, stream_uuid, {:stream_pending, event_number, stream_id})
     end
   end
 end

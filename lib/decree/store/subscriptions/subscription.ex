@@ -198,32 +198,44 @@ defmodule Decree.Store.Subscriptions.Subscription do
     {:noreply, state}
   end
 
+  # A batch from the publisher, with the `stream_id` it was read by: a stream subscription
+  # registers for it (sparkle-space/sparklespace#9811). A batch without one,
+  # `{:events, events}` (a `$all` subscription registers without the id), is judged by its
+  # numbers only, as is a notice without one, `{:events_pending, event_number}`.
   @impl GenServer
-  def handle_info({:events, events}, %Subscription{} = state) do
+  def handle_info({:stream_batch, events, stream_id}, %Subscription{} = state) do
     Logger.debug(describe(state) <> " received #{length(events)} event(s)")
 
     %Subscription{subscription: subscription} = state
 
     state =
       subscription
-      |> SubscriptionFsm.notify_events(events)
+      |> SubscriptionFsm.notify_events(events, stream_id)
       |> apply_subscription_to_state(state)
 
     noreply(state)
   end
 
+  @impl GenServer
+  def handle_info({:events, events}, %Subscription{} = state),
+    do: handle_info({:stream_batch, events, nil}, state)
+
   # The publisher stopped a batch before an event of a type this instance does not know.
   @impl GenServer
-  def handle_info({:events_pending, event_number}, %Subscription{} = state) do
+  def handle_info({:stream_pending, event_number, stream_id}, %Subscription{} = state) do
     %Subscription{subscription: subscription} = state
 
     state =
       subscription
-      |> SubscriptionFsm.notify_pending(event_number)
+      |> SubscriptionFsm.notify_pending(event_number, stream_id)
       |> apply_subscription_to_state(state)
 
     noreply(state)
   end
+
+  @impl GenServer
+  def handle_info({:events_pending, event_number}, %Subscription{} = state),
+    do: handle_info({:stream_pending, event_number, nil}, state)
 
   @impl GenServer
   def handle_info(:checkpoint, %Subscription{} = state) do
