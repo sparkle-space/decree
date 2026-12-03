@@ -21,6 +21,7 @@ defmodule Decree.Store.Sql.Statements do
         {:delete_subscription, [:schema]},
         {:try_advisory_lock, [:schema]},
         {:advisory_unlock, [:schema]},
+        {:notify_subscription_released, []},
         {:try_session_advisory_lock, [:schema]},
         {:query_held_advisory_locks, [:schema]},
         {:query_subscription_locks, [:schema]},

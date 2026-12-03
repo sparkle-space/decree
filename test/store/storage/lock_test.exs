@@ -41,5 +41,53 @@ defmodule Decree.Store.Storage.LockTest do
     ProcessHelper.shutdown(conn2)
   end
 
+  # The release of a subscription lock is announced with `pg_notify`, which a function of
+  # the same name in a schema searched before `pg_catalog` would answer instead: the
+  # statement calls it qualified (sparkle-space/sparklespace#9037).
+  test "announces a release whatever the search path", %{
+    conn: conn,
+    postgrex_config: postgrex_config,
+    schema: schema
+  } do
+    Postgrex.query!(conn, "DROP SCHEMA IF EXISTS notify_shadow CASCADE", [])
+    Postgrex.query!(conn, "CREATE SCHEMA notify_shadow", [])
+
+    Postgrex.query!(
+      conn,
+      """
+      CREATE FUNCTION notify_shadow.pg_notify(text, text) RETURNS void
+      LANGUAGE plpgsql AS $$ BEGIN END $$
+      """,
+      []
+    )
+
+    on_exit(fn ->
+      {:ok, cleanup} = Postgrex.start_link(postgrex_config)
+      Postgrex.query!(cleanup, "DROP SCHEMA IF EXISTS notify_shadow CASCADE", [])
+      GenServer.stop(cleanup)
+    end)
+
+    listener = start_supervised!({Postgrex.Notifications, postgrex_config})
+    ref = Postgrex.Notifications.listen!(listener, Lock.released_channel(schema))
+
+    shadowed =
+      start_supervised!(
+        {Postgrex,
+         Keyword.put(postgrex_config, :parameters,
+           search_path: "notify_shadow, pg_catalog, public"
+         )},
+        id: :shadowed
+      )
+
+    key = random_key()
+
+    assert :ok = Lock.notify_released(shadowed, key, schema: schema)
+
+    payload = Integer.to_string(key)
+    channel = Lock.released_channel(schema)
+
+    assert_receive {:notification, _pid, ^ref, ^channel, ^payload}
+  end
+
   def random_key, do: :rand.uniform(2_147_483_647)
 end

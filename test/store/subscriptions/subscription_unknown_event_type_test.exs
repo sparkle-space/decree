@@ -400,6 +400,33 @@ defmodule Decree.Store.Subscriptions.SubscriptionUnknownEventTypeTest do
       refute_received {:old, {:subscribed, ^old}}
       refute_received {:old, {:events, _events}}
     end
+
+    # The old instance's hold releases the lock while the new one waits as a standby on the
+    # default one-minute interval: the new one takes it within seconds
+    # (sparkle-space/sparklespace#9037).
+    test "the hold's release hands the subscription to the standby at once", %{
+      subscription_name: name
+    } do
+      old_subscriber = forwarder(:old)
+      old = subscribe(@old, name, old_subscriber, retry_interval: 60_000)
+
+      new_subscriber = forwarder(:new)
+
+      {:ok, new} =
+        TestEventStore.subscribe_to_all_streams(name, new_subscriber, retry_interval: 60_000)
+
+      assert %SubscriptionFsm{state: :initial, data: %SubscriptionState{subscribe_failures: 0}} =
+               fsm(new)
+
+      append_mixed()
+
+      assert_receive {:old, {:events, [%RecordedEvent{event_number: 1}]}}
+      :ok = Subscription.ack(old, 1, old_subscriber)
+      assert_receive {:old, {:subscription_lock_lost, ^old}}
+
+      assert_receive {:new, {:subscribed, ^new}}, 2_000
+      assert [2, 3] = receive_and_ack(:new, new, new_subscriber, 2)
+    end
   end
 
   describe "a transient subscription meeting an unknown type" do

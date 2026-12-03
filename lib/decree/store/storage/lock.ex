@@ -113,4 +113,43 @@ defmodule Decree.Store.Storage.Lock do
       {:error, _error} = reply -> reply
     end
   end
+
+  @doc """
+  Like `unlock/3`, and says whether the session held the key: `{:ok, true}` when it
+  unlocked it, `{:ok, false}` when it did not hold it, or `{:error, reason}`.
+  """
+  def release(conn, key, opts) do
+    {schema, opts} = Keyword.pop(opts, :schema)
+
+    query = Statements.advisory_unlock(schema)
+
+    case Postgrex.query(conn, query, [key], opts) do
+      {:ok, %Postgrex.Result{rows: [[unlocked]]}} when is_boolean(unlocked) -> {:ok, unlocked}
+      {:error, _error} = reply -> reply
+    end
+  end
+
+  @doc """
+  The channel a released subscription lock is announced on: the store's schema followed
+  by `.subscription_released`, as its appends are announced on `<schema>.events`.
+  """
+  def released_channel(schema) when is_binary(schema), do: schema <> ".subscription_released"
+
+  @doc """
+  Announce on `released_channel/1` that the subscription lock `key` was released, so that
+  a standby waiting for it tries to take it now. The payload is the key, in decimal.
+
+  Returns `:ok` or `{:error, reason}`.
+  """
+  def notify_released(conn, key, opts) when is_integer(key) do
+    {schema, opts} = Keyword.pop(opts, :schema)
+
+    query = Statements.notify_subscription_released()
+    params = [released_channel(schema), Integer.to_string(key)]
+
+    case Postgrex.query(conn, query, params, opts) do
+      {:ok, %Postgrex.Result{}} -> :ok
+      {:error, _error} = reply -> reply
+    end
+  end
 end

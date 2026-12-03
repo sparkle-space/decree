@@ -3,7 +3,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
 
   alias Decree.Store.{AdvisoryLocks, LogTerms, PubSub, RecordedEvent, Storage}
   alias Decree.Store.Streams.{Stream, StreamInfo}
-  alias Decree.Store.Subscriptions.{SubscriptionState, Subscriber}
+  alias Decree.Store.Subscriptions.{Standby, SubscriptionState, Subscriber}
 
   use Decree.Store.Subscriptions.GeneratedFsm,
     initial_state: :initial,
@@ -165,6 +165,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
       # to 0, and one after it replaces the id the catch-up read then finds.
       with {:ok, stream_id} <- read_stream_id(data),
            {:ok, subscription} <- create_subscription(data),
+           :ok <- await_release(data, subscription),
            {:ok, lock_ref} <- try_acquire_exclusive_lock(data, subscription),
            :ok <- subscribe_to_events(data) do
         %Storage.Subscription{subscription_id: subscription_id, last_seen: last_seen} =
@@ -182,7 +183,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
             stream_id: stream_id,
             stream_gone: false,
             subscribe_failures: 0,
-            subscribe_wait: nil
+            subscribe_wait: nil,
+            standby_id: nil
         }
 
         notify_subscribed(data)
@@ -421,7 +423,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # Lost the advisory lock: parked until the lock is taken again. The first attempt
   # comes after the full retry interval, as does each one that finds the lock taken
   # (`{:error, :lock_already_taken}`); after any other failed attempt the wait is the
-  # jittered backoff that attempt drew (`resubscribe_wait/1`). Subscribers were sent
+  # jittered backoff that attempt drew (`resubscribe_wait/1`). After an attempt that
+  # found the lock taken, the lock's announced release brings the next one forward
+  # (`Subscription`). Subscribers were sent
   # `{:subscription_lock_lost, subscription}` on the way in, and are sent
   # `{:subscribed, subscription}` again on the way out.
   defstate disconnected do
@@ -651,6 +655,17 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     )
   end
 
+  # Register as the standby for the row before the lock attempt, so that a release
+  # announced while the attempt is under way (its query found the lock taken, and the
+  # holder released and announced before the answer was handled) lands in this process's
+  # mailbox, and wakes it once the attempt has answered. `Subscription` keeps the
+  # registration only if the attempt leaves it parked as a standby (`Standby.sync/2`).
+  defp await_release(%SubscriptionState{event_store: event_store}, %Storage.Subscription{} = row) do
+    %Storage.Subscription{subscription_id: subscription_id} = row
+
+    Standby.register(event_store, subscription_id)
+  end
+
   defp try_acquire_exclusive_lock(
          %SubscriptionState{} = data,
          %Storage.Subscription{} = subscription
@@ -662,9 +677,13 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
 
     # A lock attempt that does not answer in time (or an `AdvisoryLocks` that is
     # not running) is a failed attempt, handled by `subscribe_failed/2`, rather than
-    # a crash.
+    # a crash. A lock taken by another instance carries the row's id, so the standby
+    # knows which release to wait for.
     try do
-      AdvisoryLocks.try_advisory_lock(server, subscription_id, timeout)
+      case AdvisoryLocks.try_advisory_lock(server, subscription_id, timeout) do
+        {:error, :lock_already_taken} -> {:error, :lock_already_taken, subscription_id}
+        reply -> reply
+      end
     catch
       :exit, reason -> {:error, reason}
     end
@@ -675,9 +694,18 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   #
   # `:lock_already_taken` is the normal answer for a standby: it stays silent and keeps
   # the full interval, so idle instances do not poll. The lock pool answered, so any
-  # outage is over.
-  defp subscribe_failed(%SubscriptionState{} = data, {:error, :lock_already_taken}) do
-    %SubscriptionState{data | subscribe_failures: 0, subscribe_wait: nil}
+  # outage is over. It records the row's id in `standby_id`, so that the announced
+  # release of that lock wakes it sooner (see `Subscription`).
+  defp subscribe_failed(
+         %SubscriptionState{} = data,
+         {:error, :lock_already_taken, subscription_id}
+       ) do
+    %SubscriptionState{
+      data
+      | subscribe_failures: 0,
+        subscribe_wait: nil,
+        standby_id: subscription_id
+    }
   end
 
   # Any other failure takes the backoff and counts towards it, whichever step produced
@@ -700,7 +728,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     data = %SubscriptionState{
       data
       | subscribe_failures: attempt,
-        subscribe_wait: jittered_backoff(attempt, retry_interval)
+        subscribe_wait: jittered_backoff(attempt, retry_interval),
+        standby_id: nil
     }
 
     if failures == 0 do
@@ -725,6 +754,12 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   none. The first wait is the full `retry_interval`, never jittered: it is not a
   backoff over failed attempts, and it is the poll cadence of a standby, whose attempts
   find the lock taken, so jittering it would make idle instances poll sooner.
+
+  A standby does not always wait all of it: when the instance holding the lock releases
+  it, the release is announced, and `Subscription` re-arms the standby's attempt to a
+  short random wait (0 to 500 milliseconds) instead (sparkle-space/sparklespace#9037).
+  This answer is unchanged by that: an attempt the announcement brings forward that finds
+  the lock taken again waits the full interval once more.
   """
   def resubscribe_wait(%SubscriptionState{held: %{wait: wait}}), do: wait
 
@@ -767,6 +802,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   defp resubscribe(%SubscriptionState{} = data) do
     with {:ok, stream_id} <- read_stream_id(data),
          {:ok, subscription} <- create_subscription(data),
+         :ok <- await_release(data, subscription),
          {:ok, lock_ref} <- try_acquire_exclusive_lock(data, subscription) do
       %Storage.Subscription{
         subscription_id: subscription_id,
@@ -784,7 +820,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
           lock_ref: lock_ref,
           stream_gone: false,
           subscribe_failures: 0,
-          subscribe_wait: nil
+          subscribe_wait: nil,
+          standby_id: nil
       }
 
       data =

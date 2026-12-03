@@ -118,7 +118,9 @@ defmodule Decree.Store.Subscriptions do
   event store config.
 
   A subscription waits this long before it retries subscribing after losing its
-  advisory lock or finding it taken by another instance. It is also the cap of the
+  advisory lock or finding it taken by another instance; a standby that finds it taken
+  tries sooner when the instance holding it announces its release (see
+  `Decree.Store.AdvisoryLocks`). It is also the cap of the
   backoff after any other failed subscribe attempt, or a catch-up read that returned an
   error: the backoff is one second after the first failure, doubling after each
   further consecutive one up to this interval. A failed subscribe attempt and a failed
