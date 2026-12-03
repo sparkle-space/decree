@@ -2002,21 +2002,23 @@ defmodule Decree.Store do
   again from its first event, never a refusal.
 
   A running subscription knows the stream it reads by the stream's id, read when it
-  subscribes, by every catch-up read and head check, and with every batch of events it is
-  sent while caught up (one `streams` row read per batch, for a subscription to a single
-  stream only). When it finds another stream, or none, it follows
-  the stream: it drops its position and the events it has not yet sent, puts its row back to
-  the start, and reads the stream from its first event; with no stream yet it waits for one.
+  subscribes and with the events of every catch-up read, and compares it with the id each
+  head check reads and the id read for every batch of events it is sent while caught up (one
+  `streams` row read per batch, for a subscription to a single stream only). One that knows
+  no id yet (it subscribed before its stream existed, or has just followed it) answers each
+  batch with a catch-up read instead, and delivers the stream as that read finds it, so a
+  batch read before a hard delete and sent after it is not taken for the stream's first
+  events. When it finds another stream, or none, it follows the stream: it drops its
+  position and the events it has not yet sent, puts its row back to the start, and reads the
+  stream from its first event; with no stream yet it waits for one.
   An event sent to a subscriber before then is not redelivered: its ack is taken and
   dropped, it moves no position, and the subscriber is sent nothing more until it has
   acknowledged it, so a late ack is never taken for an event of the new stream with the
   same number. Each subscriber is sent `{:subscription_stream_recreated, subscription}`
   when the subscription follows, before any event of the stream read again; a subscriber
   that skips event numbers it has already seen (as the framework's event handler does)
-  forgets them then. A checkpoint is written only while the stream it is a position in exists, so
-  an ack of a deleted event does not put a position back; the one exception is a stream
-  whose first events after the subscription started reach it after the stream was hard
-  deleted again, which are delivered and checkpointed as before. A `$all` subscription never
+  forgets them then. A checkpoint is written only while the stream it is a position in exists,
+  so an ack of a deleted event does not put a position back. A `$all` subscription never
   follows: `$all` is never hard deleted, and its position stays where it is.
 
   Each follow logs a warning naming the positions dropped and emits the telemetry event

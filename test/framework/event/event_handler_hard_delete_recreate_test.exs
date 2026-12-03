@@ -10,6 +10,7 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
   alias Decree.EventStore
   alias Decree.Event.Mapper
+  alias Decree.Helpers.Wait
 
   defmodule HardDeleteApp do
     use Decree.Application,
@@ -120,12 +121,18 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
     # The deleted stream's events are still in the handler's batch buffer when the stream is
     # recreated: they are dropped unhandled, as a lost lock drops them, and the recreated
-    # events are handled.
+    # events are handled. The hard delete waits until the handler has buffered them, well
+    # inside the batch timeout.
     test "batching with a batch timeout, drops the deleted stream's buffered events" do
-      start_supervised!(BufferingHandler)
+      handler = start_supervised!(BufferingHandler)
       stream = "recreated-buffering"
 
       append(stream, [1, 2, 3])
+
+      Wait.until(1_000, fn ->
+        assert %{batch_buffer: [_, _, _]} = :sys.get_state(handler)
+      end)
+
       hard_delete_and_recreate(stream, [101, 102])
 
       got = handled(BufferingHandler, 2, 5_000)
