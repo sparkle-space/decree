@@ -61,7 +61,10 @@ defmodule Decree.Decision.Rule do
   The build fails on anything a rule does not have: `evolve/2`, `decide/2`, `admit/2`,
   `scope_tags/1`, `initial_state/0`, `command_window_ms/0`, `handle/2`, `create:` and
   `activation:`. A public `evolve/3` builds with a warning, and nothing calls it: a rule's keys
-  reach `execute/2` in `matched_keys`, never a fold of the rule's own.
+  reach `execute/2` in `matched_keys`, never a fold of the rule's own. One of those functions,
+  or `Decree.Event.Handler`, that another `use`'s `@before_compile` adds builds with a warning,
+  because that hook runs after decree's. A `c:followup_query/3` it defines counts as one
+  written in the module, and its second read runs.
 
   ## What a dispatch does
 
@@ -346,17 +349,51 @@ defmodule Decree.Decision.Rule do
       @behaviour Decree.Decision.Rule
       @before_compile Decree.Decision.Rule
       @after_compile Decree.Decision
+      @after_compile {Decree.Decision.Rule, :__check_rule__}
 
       @decree_rule_bounds Decree.Decision.Rule.__bounds__!(__MODULE__, opts)
     end
   end
 
   @doc false
-  defmacro __before_compile__(%Macro.Env{module: module} = env) do
+  defmacro __before_compile__(%Macro.Env{module: module}) do
     with [{name, arity} | _] <- Enum.filter(@refused, &Module.defines?(module, &1)) do
       raise ArgumentError,
             "#{inspect(module)} uses Decree.Decision.Rule and defines `#{name}/#{arity}`: a " <>
               "rule reads, and the aggregate decides"
+    end
+
+    if Decree.Event.Handler in Module.get_attribute(module, :behaviour, []) do
+      raise ArgumentError,
+            "#{inspect(module)} uses Decree.Decision.Rule and declares " <>
+              "Decree.Event.Handler: a rule reacts to no event"
+    end
+
+    quote do
+      unquote(Decree.Decision.__index_families__(module))
+
+      @doc false
+      def __rule__ do
+        Map.merge(@decree_rule_bounds, %{
+          create: false,
+          followup_query?: Decree.Decision.__followup_query__(__MODULE__),
+          index_families: index_families()
+        })
+      end
+    end
+  end
+
+  # The checks on the final module, every `@before_compile` run. What decree's own hook sees
+  # has raised there; what only a later hook defines or declares built before this check read
+  # the final module, so it warns. `evolve/3` warns here alone, so once, wherever it is defined.
+  @doc false
+  def __check_rule__(%Macro.Env{module: module} = env, _bytecode) do
+    for {name, arity} <- @refused, Module.defines?(module, {name, arity}) do
+      IO.warn(
+        "#{inspect(module)} uses Decree.Decision.Rule and defines `#{name}/#{arity}` in a " <>
+          "later `use`'s `@before_compile`: a rule reads, and the aggregate decides",
+        Macro.Env.stacktrace(env)
+      )
     end
 
     if Module.defines?(module, {:evolve, 3}, :def) do
@@ -368,24 +405,11 @@ defmodule Decree.Decision.Rule do
     end
 
     if Decree.Event.Handler in Module.get_attribute(module, :behaviour, []) do
-      raise ArgumentError,
-            "#{inspect(module)} uses Decree.Decision.Rule and declares " <>
-              "Decree.Event.Handler: a rule reacts to no event"
-    end
-
-    followup_query? = Module.defines?(module, {:followup_query, 3}, :def)
-
-    quote do
-      unquote(Decree.Decision.__index_families__(module))
-
-      @doc false
-      def __rule__ do
-        Map.merge(@decree_rule_bounds, %{
-          create: false,
-          followup_query?: unquote(followup_query?),
-          index_families: index_families()
-        })
-      end
+      IO.warn(
+        "#{inspect(module)} uses Decree.Decision.Rule and declares Decree.Event.Handler in a " <>
+          "later `use`'s `@before_compile`: a rule reacts to no event",
+        Macro.Env.stacktrace(env)
+      )
     end
   end
 

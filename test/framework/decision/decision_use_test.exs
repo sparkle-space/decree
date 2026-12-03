@@ -80,6 +80,48 @@ defmodule Decree.Decision.UseTest do
     """
   end
 
+  # A `use` after `use Decree.Decision` whose `@before_compile`, run after decree's, adds
+  # `injected`. `written` is what the module body defines itself.
+  defp hooked(name, injected, written) do
+    """
+    defmodule #{name}.Hook do
+      defmacro __using__(_opts) do
+        quote do
+          @before_compile #{name}.Hook
+        end
+      end
+
+      defmacro __before_compile__(_env) do
+        quote do
+          #{injected}
+        end
+      end
+    end
+
+    defmodule #{name} do
+      use Decree.Decision, create: false
+      use #{name}.Hook
+
+      def query(_command, _context), do: []
+      def initial_state, do: nil
+      def evolve(state, _event), do: state
+      def decide(_state, _command), do: nil
+      #{written}
+    end
+    """
+  end
+
+  # `hooked/3` built as `mix compile` builds it: the messages of its warnings.
+  defp build_hooked(label, injected, written \\ "def command_window_ms, do: 1") do
+    name = "Decree.Decision.UseTest.#{label}#{System.unique_integer([:positive])}"
+
+    {result, _stderr} = with_io(:stderr, fn -> build(name, hooked(name, injected, written)) end)
+
+    assert {_dir, {:ok, _modules, %{compile_warnings: warnings}}} = result
+
+    Enum.map(warnings, & &1.message)
+  end
+
   describe "bounds" do
     test "default to what was measured" do
       assert %{max_items: 16, max_probes: 48, max_events: 1_000, max_batch_events: 100} =
@@ -221,6 +263,28 @@ defmodule Decree.Decision.UseTest do
       assert_raise ArgumentError, ~r/does not define `command_window_ms\/0`/, fn ->
         source(", create: false", "")
       end
+    end
+
+    test "is required under the compiler too" do
+      name = "Decree.Decision.UseTest.Windowless#{System.unique_integer([:positive])}"
+
+      capture_io(:stderr, fn ->
+        assert {_dir, {:error, [%{message: message}], _warnings}} =
+                 build(name, hooked(name, "", ""))
+
+        assert message =~ "#{name} uses Decree.Decision and does not define `command_window_ms/0`"
+      end)
+    end
+
+    test "may come from a later `use`'s `@before_compile`" do
+      name = "Decree.Decision.UseTest.HookedWindow#{System.unique_integer([:positive])}"
+
+      Code.eval_string(hooked(name, "def command_window_ms, do: 1", ""))
+
+      decision = Module.concat([name])
+
+      assert %{create: false} = decision.__decision__()
+      assert decision.command_window_ms() == 1
     end
   end
 
@@ -616,6 +680,19 @@ defmodule Decree.Decision.UseTest do
       assert_raise ArgumentError, ~r/reacts to no event/, fn ->
         compile("", "@behaviour Decree.Event.Handler")
       end
+    end
+
+    # Each built before the check read the final module, so each keeps building, with a warning.
+    test "`handle/2` from a later `use`'s `@before_compile` builds with a warning" do
+      warnings = build_hooked("HookedHandle", "def handle(_event, _metadata), do: :ok")
+
+      assert Enum.any?(warnings, &(&1 =~ "uses Decree.Decision and handles events"))
+    end
+
+    test "`Decree.Event.Handler` from a later `use`'s `@before_compile` builds with a warning" do
+      warnings = build_hooked("HookedBehaviour", "@behaviour Decree.Event.Handler")
+
+      assert Enum.any?(warnings, &(&1 =~ "uses Decree.Decision and handles events"))
     end
 
     test "no module of decree is a process manager" do
