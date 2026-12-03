@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+- **A stream subscription that subscribed before its stream existed no longer loses the first events of a stream recreated after a hard delete.** The publisher reads a batch of events when their append is notified and sends it after, so a batch could reach a stream subscription after its stream had been hard deleted. A subscription that had not read its stream yet (it subscribed before the stream existed, or had just followed a hard delete, including across a lost lock) could not tell that batch from the stream's first: it delivered the deleted events, wrote their position over the hard delete's reset, and then ignored the recreated stream's events as already seen, for good, as a restart resumed from that position. Or it never settled, reading the recreated stream again and again. Now such a subscription answers a batch by reading the stream as it is, and delivers only that: one read per batch, only until it has read the stream once. A subscription to `$all` is unchanged. (sparkle-space/sparklespace#9657)
+
 ## 0.6.1 (2026-12-03)
 
 An additive change, so the next release is a patch: no public API is removed or renamed, no store schema changes, and every default is as before.

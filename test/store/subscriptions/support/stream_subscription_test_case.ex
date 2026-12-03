@@ -145,6 +145,8 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
       test "should be sent to subscriber", %{subscriber: subscriber} = context do
         events = create_recorded_events(context, 1)
 
+        create_stream(context)
+
         subscription =
           create_subscription(context)
           |> SubscriptionFsm.catch_up()
@@ -220,6 +222,8 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
         initial_events = Enum.take(events, 3)
         remaining_events = Enum.drop(events, 3)
 
+        create_stream(context)
+
         subscription =
           create_subscription(context)
           |> SubscriptionFsm.catch_up()
@@ -276,6 +280,8 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
         initial_events = Enum.take(events, 3)
         remaining_events = Enum.drop(events, 3)
 
+        create_stream(context)
+
         subscription =
           create_subscription(context)
           |> SubscriptionFsm.catch_up()
@@ -318,6 +324,8 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
         initial_events = Enum.take(events, 3)
         remaining_events = Enum.drop(events, 3)
 
+        create_stream(context)
+
         subscription =
           create_subscription(context, max_size: 3)
           |> SubscriptionFsm.catch_up()
@@ -354,6 +362,8 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
         events = create_recorded_events(context, 6)
         initial_events = Enum.take(events, 3)
         remaining_events = Enum.drop(events, 3)
+
+        create_stream(context)
 
         subscription =
           create_subscription(context, max_size: 3)
@@ -441,6 +451,18 @@ defmodule Decree.Store.Subscriptions.StreamSubscriptionTestCase do
       subscriber = SubscriptionHelpers.start_subscriber()
 
       [subscriber: subscriber]
+    end
+
+    # A stream subscription takes a batch it is sent only once it knows its stream's id, which
+    # it reads when it subscribes: a stream with no events, so the events these tests notify by
+    # hand reach the subscriber without a read (sparkle-space/sparklespace#9657). `$all` has
+    # its row already.
+    defp create_stream(%{stream_uuid: "$all"}), do: :ok
+
+    defp create_stream(%{conn: conn, schema: schema, stream_uuid: stream_uuid}) do
+      {:ok, _stream_id} = StoreRows.insert_stream(conn, schema, stream_uuid)
+
+      :ok
     end
 
     defp create_subscription(context, opts \\ []) do

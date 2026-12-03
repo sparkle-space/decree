@@ -108,10 +108,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   #   subscribed          notify_events, past events (reads    follows; a failed read asks
   #                         the id)                              for a catch-up read
   #   subscribed          notify_events, expected events       follows (the batch is
-  #                         (reads the id)                       dropped); with no id known
-  #                                                              adopts the id, or with no
-  #                                                              stream enqueues them as
-  #                                                              before; a failed read asks
+  #                         (reads the id)                       dropped); a failed read asks
   #                                                              for a catch-up read
   #   any but unsubscribed  ack, checkpoint, unsubscribe,      a checkpoint write after the
   #                         hold, terminate (the write)          delete writes nothing and
@@ -126,7 +123,24 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # A follow sends each subscriber `{:subscription_stream_recreated, subscription}` before
   # any event of the stream read again.
   #
-  # Every other cell is as before: `notify_events` outside `subscribed` tracks
+  # A stream subscription that knows no id (it subscribed before its stream existed, or
+  # followed it and has not read it since) takes one only at a subscribe or with the events
+  # of a catch-up read (sparkle-space/sparklespace#9657). The publisher reads a batch by the
+  # stream's id and sends it after, so a batch can be of a stream hard deleted since, and
+  # nothing in it says so:
+  #
+  #   state               signal                               with no id known
+  #   subscribed          notify_events, past or expected      asks for a catch-up read; the
+  #                                                              batch is not enqueued
+  #   subscribed          check_head                           takes no id
+  #   disconnected, held  subscribe, probe -> resubscribe      takes the id read, and the
+  #                                                              row's position for its whole
+  #                                                              cursor
+  #   request_catch_up,   the catch-up read                    reads with `last_received` at
+  #   catching_up,                                               `last_sent`, and takes the id
+  #   catch_up_retry                                             read with the events
+  #
+  # Every other cell: `notify_events` and `notify_pending` outside `subscribed` track
   # `last_received` only, and the catch-up read that follows compares the id; a head check
   # outside `subscribed`, or with a hold pending, changes nothing.
 
@@ -319,15 +333,16 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     #
     # The same read gives the stream's id: another id than the one followed, or no stream
     # after one was known, is a hard delete, and the subscription follows the stream
-    # (sparkle-space/sparklespace#8386).
+    # (sparkle-space/sparklespace#8386). A subscription that knows no id does not take the
+    # one read here, with none of the stream's events: a batch of a stream hard deleted
+    # since, still on its way, would then be taken for the stream read here. It takes the id
+    # with the events of its next catch-up read (sparkle-space/sparklespace#9657).
     defevent check_head, data: %SubscriptionState{hold_pending: nil} = data do
       case read_head(data) do
         {:ok, head, stream_id} ->
           if stream_changed?(data, stream_id) do
             follow_stream(data, :head_check)
           else
-            data = adopt_stream_id(data, stream_id)
-
             %SubscriptionState{
               head_seen: target,
               last_received: last_received,
@@ -798,7 +813,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # way `last_received` is not raised: a position received in the deleted stream is not one
   # in the recreated stream, and an empty read would never reach it. A row below this
   # instance's own last ack with the same stream was reset under it, by a hard delete or an
-  # operator: its position is taken for all three.
+  # operator: its position is taken for all three. So is the row of a stream subscription
+  # that knew no id: a position it received while parked can be one of a stream hard deleted
+  # since (sparkle-space/sparklespace#9657).
   defp resubscribe(%SubscriptionState{} = data) do
     with {:ok, stream_id} <- read_stream_id(data),
          {:ok, subscription} <- create_subscription(data),
@@ -829,7 +846,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
           changed? and (is_nil(stream_id) or last_ack <= own_last_ack) ->
             follow_stream_data(data, :subscribe)
 
-          changed? or last_ack < own_last_ack ->
+          changed? or last_ack < own_last_ack or knows_no_stream_id?(data) ->
             %SubscriptionState{
               data
               | last_received: last_ack,
@@ -961,6 +978,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   end
 
   def catch_up_from_stream(%SubscriptionState{queue_size: 0} = data) do
+    data = untrust_received(data)
+
     %SubscriptionState{last_sent: last_sent, last_received: last_received} = data
 
     result = read_stream_forward(data)
@@ -1013,6 +1032,27 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   def catch_up_from_stream(%SubscriptionState{} = data) do
     next_state(:catching_up, data)
   end
+
+  # A stream subscription that knows no stream id reads with `last_received` at `last_sent`
+  # (sparkle-space/sparklespace#9657). A position above it came from a batch or a position
+  # notice taken outside `subscribed` (`track_last_received/2` in the catch-alls), or from a
+  # notice while subscribed, before any read named the stream: it can be a position in a
+  # stream hard deleted since. The read reads every event after `last_sent` that the stream
+  # holds now, and raises `last_received` to the last of them; one of a deleted stream left
+  # above them would be past every recreated event below it (ignored), and a read that finds
+  # nothing more would never meet it (a catch-up that never ends). A resubscribe, which
+  # takes the id before its catch-up read, takes the row's position for the whole cursor for
+  # the same reason (`resubscribe/1`). `$all` and a subscription that knows its id keep
+  # `last_received`.
+  defp untrust_received(%SubscriptionState{last_sent: last_sent} = data) do
+    if knows_no_stream_id?(data),
+      do: %SubscriptionState{data | last_received: last_sent},
+      else: data
+  end
+
+  # A subscription to one stream that has not taken its stream's id (`$all` never takes one).
+  defp knows_no_stream_id?(%SubscriptionState{stream_uuid: @all_stream}), do: false
+  defp knows_no_stream_id?(%SubscriptionState{stream_id: stream_id}), do: is_nil(stream_id)
 
   # A catch-up read of the stream followed: `last_sent` and `last_received` are as they were
   # before the read.
@@ -1109,9 +1149,12 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # looks the same: the stream's id is read (one `streams` row, no lock) and, if it is
   # another than the one followed, or there is no stream, the subscription follows it
   # (sparkle-space/sparklespace#8386). A failed read asks for a catch-up read, which reads
-  # the id with the events. A subscription that knows no id (`$all`, or a stream subscription
-  # whose stream has not been read since it was created) ignores the batch, as before.
-  defp past_events(%SubscriptionState{stream_id: nil} = data), do: next_state(:subscribed, data)
+  # the id with the events. `$all` ignores the batch and reads nothing; a stream
+  # subscription that knows no id asks for a catch-up read (`unknown_stream_batch/1`).
+  defp past_events(%SubscriptionState{stream_uuid: @all_stream} = data),
+    do: next_state(:subscribed, data)
+
+  defp past_events(%SubscriptionState{stream_id: nil} = data), do: unknown_stream_batch(data)
 
   defp past_events(%SubscriptionState{} = data) do
     case read_stream_id(data) do
@@ -1131,16 +1174,22 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     end
   end
 
-  # The next events, while subscribed. A stream subscription reads its stream's id first
-  # (one `streams` row, no lock) for every such batch (sparkle-space/sparklespace#8386).
-  # Another id than the one followed, or no stream after one was known, is a hard delete:
-  # the batch can be the recreated stream's event after the subscription's position, whose
-  # wake-up for the events before it was lost, and enqueued it would be delivered ahead of
-  # them. So the subscription follows the stream instead, and reads it from version 1.
-  # Otherwise it takes the id when none was known and enqueues the batch; with no stream and
-  # no id known (the events' stream was hard deleted after their append) the batch is
-  # enqueued as before, and the next one reads again. A failed read asks for a catch-up read,
-  # which reads the id with the events. `$all` reads nothing.
+  # The next events, while subscribed. A stream subscription that knows its stream's id
+  # reads the id now (one `streams` row, no lock) for every such batch
+  # (sparkle-space/sparklespace#8386). Another id than the one followed, or no stream, is a
+  # hard delete: the batch can be the recreated stream's event after the subscription's
+  # position, whose wake-up for the events before it was lost, and enqueued it would be
+  # delivered ahead of them. So the subscription follows the stream instead, and reads it
+  # from version 1. The same id: the batch is enqueued. A failed read asks for a catch-up
+  # read, which reads the id with the events. A stream subscription that knows no id asks
+  # for a catch-up read (`unknown_stream_batch/1`). `$all` reads nothing.
+  defp expected_events(
+         %SubscriptionState{stream_uuid: stream_uuid, stream_id: nil} = data,
+         _events
+       )
+       when stream_uuid != @all_stream,
+       do: unknown_stream_batch(data)
+
   defp expected_events(%SubscriptionState{stream_uuid: stream_uuid} = data, events)
        when stream_uuid != @all_stream do
     case read_stream_id(data) do
@@ -1148,7 +1197,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
         if stream_changed?(data, stream_id) do
           follow_stream(data, :notify)
         else
-          data |> adopt_stream_id(stream_id) |> enqueue_expected_events(events)
+          enqueue_expected_events(data, events)
         end
 
       {:error, reason} ->
@@ -1164,6 +1213,20 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
 
   defp expected_events(%SubscriptionState{} = data, events),
     do: enqueue_expected_events(data, events)
+
+  # A batch of a stream subscription that knows no stream id: it subscribed before its stream
+  # existed, or followed a hard delete and has not read the stream since
+  # (sparkle-space/sparklespace#9657). The publisher reads a batch by the stream's id when it
+  # is notified and sends it after, so the batch can be of a stream hard deleted in between,
+  # and nothing in it tells that stream from the one under the uuid now. It is neither
+  # enqueued nor ignored: the subscription asks for a catch-up read, which reads the stream as
+  # it is now, from `last_sent + 1`, and takes its id with the events. One read per batch,
+  # only until the id is known.
+  defp unknown_stream_batch(%SubscriptionState{} = data) do
+    Logger.debug(describe(data) <> " knows no stream id for a batch, requesting catch up")
+
+    next_state(:request_catch_up, data)
+  end
 
   defp enqueue_expected_events(%SubscriptionState{} = data, events) do
     Logger.debug(describe(data) <> " is enqueueing #{length(events)} event(s)")
@@ -2134,7 +2197,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # (sparkle-space/sparklespace#8386): after a hard delete, an ack of an event of the deleted
   # stream writes nothing, so it cannot put back a position the hard delete reset, and sets
   # `stream_gone`, so the subscription follows the stream (`check_stream`). `$all`, and a
-  # stream subscription that knows no id (it has acknowledged nothing since), write as before.
+  # stream subscription that knows no id, write by the row's id alone. A stream subscription
+  # enqueues events only once it knows the id (sparkle-space/sparklespace#9657), so one that
+  # knows none has nothing of its own to acknowledge: an ack it takes is one a follow retired.
   defp write_checkpoint(%SubscriptionState{subscription_id: subscription_id} = data)
        when is_integer(subscription_id) do
     %SubscriptionState{
