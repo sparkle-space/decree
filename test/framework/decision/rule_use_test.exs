@@ -103,6 +103,85 @@ defmodule Decree.Decision.RuleUseTest do
         end
       end
     end
+
+    test "nothing of `evolve/3`, and warns of it once" do
+      warnings = build_rule("Folding", "", "def evolve(state, _event, _matched_keys), do: state")
+
+      assert Enum.count(warnings, &(&1 =~ "defines `evolve/3`: a rule never folds")) == 1
+    end
+  end
+
+  # Each built before the checks read the final module, so each keeps building, with a warning.
+  describe "a later `use`'s `@before_compile`" do
+    for {callback, source} <- [
+          {"evolve/2", "def evolve(state, _event), do: state"},
+          {"decide/2", "def decide(_state, _command), do: nil"},
+          {"admit/2", "def admit(_state, _command), do: :ok"},
+          {"scope_tags/1", "def scope_tags(_command), do: []"},
+          {"initial_state/0", "def initial_state, do: nil"},
+          {"command_window_ms/0", "def command_window_ms, do: 1"},
+          {"handle/2", "def handle(_event, _metadata), do: :ok"}
+        ] do
+      test "defining `#{callback}` builds with a warning" do
+        warnings = build_rule("Hooked", unquote(source))
+        defined = "uses Decree.Decision.Rule and defines `#{unquote(callback)}` in a later"
+
+        assert Enum.any?(warnings, &(&1 =~ defined))
+        assert Enum.any?(warnings, &(&1 =~ "a rule reads, and the aggregate decides"))
+      end
+    end
+
+    test "defining `evolve/3` builds with the warning a body's does" do
+      warnings = build_rule("HookedFold", "def evolve(state, _event, _matched_keys), do: state")
+
+      assert Enum.count(warnings, &(&1 =~ "defines `evolve/3`: a rule never folds")) == 1
+    end
+
+    test "declaring `Decree.Event.Handler` builds with a warning" do
+      warnings = build_rule("HookedBehaviour", "@behaviour Decree.Event.Handler")
+
+      assert Enum.any?(
+               warnings,
+               &(&1 =~ "uses Decree.Decision.Rule and declares Decree.Event.Handler")
+             )
+    end
+  end
+
+  # A rule with a `use` after `use Decree.Decision.Rule` whose `@before_compile`, run after
+  # decree's, adds `injected`, built as `mix compile` builds it: the messages of its warnings.
+  # `written` is what the module body defines itself.
+  defp build_rule(label, injected, written \\ "") do
+    name = "Decree.Decision.RuleUseTest.#{label}#{System.unique_integer([:positive])}"
+
+    source = """
+    defmodule #{name}.Hook do
+      defmacro __using__(_opts) do
+        quote do
+          @before_compile #{name}.Hook
+        end
+      end
+
+      defmacro __before_compile__(_env) do
+        quote do
+          #{injected}
+        end
+      end
+    end
+
+    defmodule #{name} do
+      use Decree.Decision.Rule
+      use #{name}.Hook
+
+      def query(_command, _context), do: []
+      #{written}
+    end
+    """
+
+    {result, _stderr} = with_io(:stderr, fn -> build(name, source) end)
+
+    assert {_dir, {:ok, _modules, %{compile_warnings: warnings}}} = result
+
+    Enum.map(warnings, & &1.message)
   end
 
   describe "`index_families/0`" do
