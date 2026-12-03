@@ -721,9 +721,10 @@ defmodule Decree.Store do
       def subscribe(stream_uuid, opts \\ []) do
         name = name(opts)
 
-        # `:notices` registers a subscription process for the publisher's position notices,
-        # which a transient subscriber is never sent.
-        PubSub.subscribe(name, stream_uuid, Keyword.drop(opts, [:name, :notices]))
+        # `:notices` and `:stream_id` register a subscription process for the publisher's
+        # position notices and for the stream id of each batch, which a transient subscriber
+        # is never sent: it is sent `{:events, events}`.
+        PubSub.subscribe(name, stream_uuid, Keyword.drop(opts, [:name, :notices, :stream_id]))
       end
 
       def subscribe_to_stream(stream_uuid, subscription_name, subscriber, opts \\ []) do
