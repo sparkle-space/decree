@@ -133,6 +133,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   #   subscribed          notify_events, past or expected      asks for a catch-up read; the
   #                                                              batch is not enqueued
   #   subscribed          check_head                           takes no id
+  #   disconnected, held  subscribe, probe -> resubscribe      takes the id read, and the
+  #                                                              row's position for its whole
+  #                                                              cursor
   #   request_catch_up,   the catch-up read                    reads with `last_received` at
   #   catching_up,                                               `last_sent`, and takes the id
   #   catch_up_retry                                             read with the events
@@ -810,7 +813,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # way `last_received` is not raised: a position received in the deleted stream is not one
   # in the recreated stream, and an empty read would never reach it. A row below this
   # instance's own last ack with the same stream was reset under it, by a hard delete or an
-  # operator: its position is taken for all three.
+  # operator: its position is taken for all three. So is the row of a stream subscription
+  # that knew no id: a position it received while parked can be one of a stream hard deleted
+  # since (sparkle-space/sparklespace#9657).
   defp resubscribe(%SubscriptionState{} = data) do
     with {:ok, stream_id} <- read_stream_id(data),
          {:ok, subscription} <- create_subscription(data),
@@ -841,7 +846,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
           changed? and (is_nil(stream_id) or last_ack <= own_last_ack) ->
             follow_stream_data(data, :subscribe)
 
-          changed? or last_ack < own_last_ack ->
+          changed? or last_ack < own_last_ack or knows_no_stream_id?(data) ->
             %SubscriptionState{
               data
               | last_received: last_ack,
@@ -1035,14 +1040,19 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   # stream hard deleted since. The read reads every event after `last_sent` that the stream
   # holds now, and raises `last_received` to the last of them; one of a deleted stream left
   # above them would be past every recreated event below it (ignored), and a read that finds
-  # nothing more would never meet it (a catch-up that never ends). `$all` and a subscription
-  # that knows its id keep `last_received`.
-  defp untrust_received(%SubscriptionState{stream_uuid: @all_stream} = data), do: data
+  # nothing more would never meet it (a catch-up that never ends). A resubscribe, which
+  # takes the id before its catch-up read, takes the row's position for the whole cursor for
+  # the same reason (`resubscribe/1`). `$all` and a subscription that knows its id keep
+  # `last_received`.
+  defp untrust_received(%SubscriptionState{last_sent: last_sent} = data) do
+    if knows_no_stream_id?(data),
+      do: %SubscriptionState{data | last_received: last_sent},
+      else: data
+  end
 
-  defp untrust_received(%SubscriptionState{stream_id: nil, last_sent: last_sent} = data),
-    do: %SubscriptionState{data | last_received: last_sent}
-
-  defp untrust_received(%SubscriptionState{} = data), do: data
+  # A subscription to one stream that has not taken its stream's id (`$all` never takes one).
+  defp knows_no_stream_id?(%SubscriptionState{stream_uuid: @all_stream}), do: false
+  defp knows_no_stream_id?(%SubscriptionState{stream_id: stream_id}), do: is_nil(stream_id)
 
   # A catch-up read of the stream followed: `last_sent` and `last_received` are as they were
   # before the read.
