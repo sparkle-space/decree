@@ -3,7 +3,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
 
   alias Decree.Store.{AdvisoryLocks, LogTerms, PubSub, RecordedEvent, Storage}
   alias Decree.Store.Streams.{Stream, StreamInfo}
-  alias Decree.Store.Subscriptions.{SubscriptionState, Subscriber}
+  alias Decree.Store.Subscriptions.{Standby, SubscriptionState, Subscriber}
 
   use Decree.Store.Subscriptions.GeneratedFsm,
     initial_state: :initial,
@@ -165,6 +165,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
       # to 0, and one after it replaces the id the catch-up read then finds.
       with {:ok, stream_id} <- read_stream_id(data),
            {:ok, subscription} <- create_subscription(data),
+           :ok <- await_release(data, subscription),
            {:ok, lock_ref} <- try_acquire_exclusive_lock(data, subscription),
            :ok <- subscribe_to_events(data) do
         %Storage.Subscription{subscription_id: subscription_id, last_seen: last_seen} =
@@ -654,6 +655,17 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
     )
   end
 
+  # Register as the standby for the row before the lock attempt, so that a release
+  # announced while the attempt is under way (its query found the lock taken, and the
+  # holder released and announced before the answer was handled) lands in this process's
+  # mailbox, and wakes it once the attempt has answered. `Subscription` keeps the
+  # registration only if the attempt leaves it parked as a standby (`Standby.sync/2`).
+  defp await_release(%SubscriptionState{event_store: event_store}, %Storage.Subscription{} = row) do
+    %Storage.Subscription{subscription_id: subscription_id} = row
+
+    Standby.register(event_store, subscription_id)
+  end
+
   defp try_acquire_exclusive_lock(
          %SubscriptionState{} = data,
          %Storage.Subscription{} = subscription
@@ -790,6 +802,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionFsm do
   defp resubscribe(%SubscriptionState{} = data) do
     with {:ok, stream_id} <- read_stream_id(data),
          {:ok, subscription} <- create_subscription(data),
+         :ok <- await_release(data, subscription),
          {:ok, lock_ref} <- try_acquire_exclusive_lock(data, subscription) do
       %Storage.Subscription{
         subscription_id: subscription_id,

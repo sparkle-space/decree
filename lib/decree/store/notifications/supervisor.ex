@@ -38,7 +38,7 @@ defmodule Decree.Store.Notifications.Supervisor do
           # Announced releases of subscription locks, which wake this instance's standbys
           # (`Decree.Store.AdvisoryLocks`). The registry is started before this supervisor.
           release_channel: Storage.Lock.released_channel(schema),
-          standby_registry: Module.concat([event_store, Subscriptions.Registry])
+          standby_registry: Subscriptions.Standby.registry(event_store)
         ]
 
     hibernate_after = Subscriptions.hibernate_after(event_store, config)

@@ -65,8 +65,8 @@ defmodule Decree.Store.AdvisoryLocks do
   # available and queuing is disabled"), the owner of a lock attempt retries it from
   # about a second, doubling up to its retry interval, and nothing queued behind them
   # here (a disconnect, a pool or owner `:DOWN`) waits on the pool. A lock already
-  # taken is not a failure: its owner tries again after the full interval, or at once
-  # when the lock's release is announced (below). The cleanup
+  # taken is not a failure: its owner tries again after the full interval, or within
+  # half a second when the lock's release is announced (below). The cleanup
   # driven by the connection listener, by owner `:DOWN`s and by an owner's own `unlock/3`
   # (a subscription holding before an event of an unknown type) does queue: it runs during
   # reconnects, when the connection is briefly unavailable, and failing it would end
@@ -79,7 +79,8 @@ defmodule Decree.Store.AdvisoryLocks do
   # its payload, sent on the same session after the unlock has returned
   # (sparkle-space/sparklespace#9037). The notifications connection of every instance on
   # the store listens on it and wakes its own standby for that subscription, which then
-  # tries the lock at once rather than after its full retry interval. The announcement
+  # tries the lock after a random wait of up to half a second rather than after its full
+  # retry interval. The announcement
   # carries no authority: the standby still has to take the lock, and a loser waits its
   # interval again. It is best effort: a failed NOTIFY is logged and changes nothing
   # else, and a lock lost with its session (a disconnect, a pool down or replaced) is not
@@ -328,8 +329,8 @@ defmodule Decree.Store.AdvisoryLocks do
   # lock released and announced) first. Whatever is still tracked when `terminate/2` runs
   # (an owner still alive, or a `:DOWN` that raced the shutdown) is released here as
   # `release_lock/2` releases it, unlocked on its live session and, when the session held
-  # it, announced, so a standby on another instance takes it at once rather than after
-  # its retry interval. Owners are not told: they are stopping too.
+  # it, announced, so a standby on another instance tries it within half a second rather
+  # than after its retry interval. Owners are not told: they are stopping too.
   #
   # It is bounded by `@shutdown_budget`, under the child's `shutdown:`: each query takes
   # what is left of it and does not queue for the connection, which only this process

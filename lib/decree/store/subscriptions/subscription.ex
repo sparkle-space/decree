@@ -12,7 +12,7 @@ defmodule Decree.Store.Subscriptions.Subscription do
   require Logger
 
   alias Decree.Store.{LogTerms, RecordedEvent}
-  alias Decree.Store.Subscriptions.{SubscriptionFsm, Subscription, SubscriptionState}
+  alias Decree.Store.Subscriptions.{Standby, SubscriptionFsm, Subscription, SubscriptionState}
 
   defstruct [
     :stream_uuid,
@@ -26,8 +26,8 @@ defmodule Decree.Store.Subscriptions.Subscription do
     # `{:check_head, token}` message, or `nil`. There is at most one (see
     # `arm_head_check/1`).
     :head_check_timer,
-    # The `subscription_id` this process is registered under as a standby (see
-    # `sync_standby/1`), or `nil`.
+    # The `subscription_id` this process is registered under as a standby after its last
+    # event (see `sync_standby/1`), or `nil`.
     :standby
   ]
 
@@ -36,24 +36,6 @@ defmodule Decree.Store.Subscriptions.Subscription do
   # several instances, and of many subscriptions released together, do not all query at
   # one instant.
   @standby_wake_max 500
-
-  @doc """
-  The announced release of the subscription lock `payload` (its `subscription_id`, in
-  decimal, as `Decree.Store.Storage.Lock.notify_released/3` sends it): wake this event
-  store instance's standby for it, if it has one. Any other payload, or an id with no
-  standby here, does nothing.
-  """
-  def standby_released(registry, payload) when is_binary(payload) do
-    with {subscription_id, ""} <- Integer.parse(payload),
-         [{pid, _value}] <- Registry.lookup(registry, standby_key(subscription_id)) do
-      send(pid, {:standby_released, subscription_id})
-    end
-
-    :ok
-  rescue
-    # The registry is not running: the instance is stopping.
-    ArgumentError -> :ok
-  end
 
   def start_link(opts) do
     {start_opts, subscription_opts} =
@@ -168,7 +150,7 @@ defmodule Decree.Store.Subscriptions.Subscription do
     {:noreply, state}
   end
 
-  # The instance holding this standby's lock released it (`standby_released/2`): attempt
+  # The instance holding this standby's lock released it (`Standby.released/2`): attempt
   # after a short random wait rather than the rest of the full interval, unless an attempt
   # is due sooner. The attempt still has to take the lock; one that finds it taken again
   # waits the full interval. A wake for an id this process no longer waits on as a standby
@@ -439,21 +421,16 @@ defmodule Decree.Store.Subscriptions.Subscription do
   end
 
   # A subscription parked because its last attempt found the lock taken by another
-  # instance is a standby for that lock's `subscription_id`: it is registered under it in
-  # the instance's subscriptions registry, so that the announced release of the lock
-  # reaches it alone (`standby_released/2`). It is unregistered once it is anything else:
-  # subscribed, held, failing for another reason, or stopped (the registry drops a stopped
-  # process by itself).
-  defp sync_standby(%Subscription{standby: registered} = state) do
-    case standby_id(state) do
-      ^registered ->
-        state
+  # instance is the standby for that lock's `subscription_id`, registered under it so
+  # that the announced release of the lock reaches it alone (`Standby`). Its attempt
+  # registered it before it asked for the lock; it stays registered only while it is
+  # parked as a standby, and any other outcome (subscribed, held, failing for another
+  # reason) drops the key. The registry drops a stopped process by itself.
+  defp sync_standby(%Subscription{} = state) do
+    %Subscription{subscription: %SubscriptionFsm{data: data}} = state
+    %SubscriptionState{event_store: event_store} = data
 
-      wanted ->
-        state
-        |> unregister_standby()
-        |> register_standby(wanted)
-    end
+    %Subscription{state | standby: Standby.sync(event_store, standby_id(state))}
   end
 
   defp standby_id(%Subscription{
@@ -466,38 +443,6 @@ defmodule Decree.Store.Subscriptions.Subscription do
        do: id
 
   defp standby_id(%Subscription{}), do: nil
-
-  defp unregister_standby(%Subscription{standby: nil} = state), do: state
-
-  defp unregister_standby(%Subscription{standby: id} = state) do
-    :ok = Registry.unregister(registry(state), standby_key(id))
-
-    %Subscription{state | standby: nil}
-  rescue
-    # The registry is not running: the instance is stopping.
-    ArgumentError -> %Subscription{state | standby: nil}
-  end
-
-  defp register_standby(%Subscription{} = state, nil), do: state
-
-  # Should the key be taken (not by this process: it holds one key at most), the
-  # subscription waits its interval, as before; the next pass tries again.
-  defp register_standby(%Subscription{} = state, id) do
-    case Registry.register(registry(state), standby_key(id), nil) do
-      {:ok, _owner} -> %Subscription{state | standby: id}
-      {:error, {:already_registered, _pid}} -> state
-    end
-  rescue
-    ArgumentError -> state
-  end
-
-  defp standby_key(subscription_id), do: {:standby, subscription_id}
-
-  defp registry(%Subscription{subscription: %SubscriptionFsm{data: data}}) do
-    %SubscriptionState{event_store: event_store} = data
-
-    Module.concat([event_store, Decree.Store.Subscriptions.Registry])
-  end
 
   # A subscribed subscription with no head check pending arms one, after a wait drawn by
   # `SubscriptionFsm.head_check_wait/1`. A pending one is never reset: this runs after

@@ -18,7 +18,7 @@ defmodule Decree.Store.Notifications.Connection do
 
   Given a `:release_channel` (the store's `<schema>.subscription_released`) and a
   `:standby_registry`, it listens on that channel too, in the same `LISTEN` query, and
-  hands each notification on it to `Decree.Store.Subscriptions.Subscription.standby_released/2`
+  hands each notification on it to the standby subscription registered for its payload
   rather than to the Listener: an advisory lock another instance released wakes this
   instance's standby for it (sparkle-space/sparklespace#9037). Without one it listens on
   `:channel` alone.
@@ -42,7 +42,7 @@ defmodule Decree.Store.Notifications.Connection do
   require Logger
 
   alias Decree.Store.LogTerms
-  alias Decree.Store.Subscriptions.Subscription
+  alias Decree.Store.Subscriptions.Standby
   alias Postgrex.SimpleConnection
 
   @keepalive_interval 5_000
@@ -150,7 +150,7 @@ defmodule Decree.Store.Notifications.Connection do
 
   @impl true
   def notify(channel, payload, %{release_channel: channel} = state) when is_binary(channel) do
-    Subscription.standby_released(state.standby_registry, payload)
+    Standby.released(state.standby_registry, payload)
   end
 
   def notify(channel, payload, state) do
