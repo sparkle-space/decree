@@ -24,7 +24,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
   import ExUnit.CaptureLog
 
   alias Decree.Store.{AdvisoryLocks, MonitoredServer, RecordedEvent, TcpProxy, UUID, Wait}
-  alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm, SubscriptionState}
+  alias Decree.Store.Subscriptions.{Standby, Subscription, SubscriptionFsm, SubscriptionState}
 
   # The full wait, in the tests that prove a retry does not take it.
   @full_interval 60_000
@@ -305,9 +305,20 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
       {:ok, standby} =
         subscribe(:retry_standby, subscription_name, @pending_interval, concurrency_limit: 2)
 
+      {ref, _due_at, _token} = timer = subscribe_timer(standby)
+
+      # The lock is freed with no announcement reaching the standby, as when its holder
+      # crashes or loses its session. Since sparkle-space/sparklespace#9037 a release
+      # announced to a registered standby wakes it within 500 ms, which would take the lock
+      # before the subscriber connects and replace the parked timer, so the test would no
+      # longer reach the case it names (sparkle-space/sparklespace#9840).
+      suppress_wake(standby)
+
       stop_supervised!(:retry_holder)
 
       Wait.until(@soon, fn -> assert advisory_locks(conn) == 0 end)
+
+      assert subscribe_timer(standby) == timer
 
       # A second subscriber connects, and its attempt at once takes the lock.
       subscriber = spawn_link(fn -> Process.sleep(:infinity) end)
@@ -320,6 +331,9 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
         )
 
       assert_receive {:subscribed, ^standby}, @soon
+
+      assert subscribe_timer(standby) == nil
+      assert Process.read_timer(ref) == false
 
       trace(standby)
 
@@ -545,6 +559,27 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
   end
 
   defp subscribe_timer(subscription), do: :sys.get_state(subscription).subscribe_timer
+
+  # Unregister the parked standby `subscription`, so the announced release of its lock
+  # does not reach it. Only the process that holds a registry key can drop it, so the
+  # standby drops its own, inside `:sys.replace_state/2`.
+  defp suppress_wake(subscription) do
+    %Subscription{
+      standby: id,
+      subscription: %SubscriptionFsm{data: %SubscriptionState{event_store: event_store}}
+    } = :sys.get_state(subscription)
+
+    assert is_integer(id)
+
+    :sys.replace_state(subscription, fn %Subscription{standby: ^id} = state ->
+      nil = Standby.sync(event_store, nil)
+
+      %Subscription{state | standby: nil}
+    end)
+
+    # `Standby.sync/2` does nothing given a registry that is not running.
+    assert Registry.lookup(Standby.registry(event_store), {:standby, id}) == []
+  end
 
   defp advisory_locks(conn) do
     %Postgrex.Result{rows: [[count]]} =
