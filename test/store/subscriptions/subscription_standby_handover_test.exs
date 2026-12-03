@@ -13,7 +13,7 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
 
   import Decree.Store.SubscriptionHelpers, only: [wait_for_lock_pool: 1]
 
-  alias Decree.Store.{EventFactory, MonitoredServer, RecordedEvent, Storage, UUID}
+  alias Decree.Store.{EventFactory, MonitoredServer, RecordedEvent, Storage, UUID, Wait}
   alias Decree.Store.Subscriptions.{Subscription, SubscriptionFsm, SubscriptionState}
 
   @standby :standby_store
@@ -103,6 +103,77 @@ defmodule Decree.Store.Subscriptions.SubscriptionStandbyHandoverTest do
   end
 
   describe "the announcement" do
+    # The release can be announced while the standby's own lock attempt is under way: its
+    # query finds the lock taken, and the announcement reaches its instance before that
+    # answer has been handled. It must not be lost (sparkle-space/sparklespace#9037).
+    #
+    # Made deterministic: a test connection holds the lock throughout, and the standby
+    # instance's lock process is suspended, so the attempt waits in its mailbox. The
+    # announcement is sent then, and an append after it is the barrier that the standby
+    # instance has handled it (Postgres delivers notifications in commit order, and the
+    # notifications connection handles them in order). The lock process resumes, the
+    # attempt is refused, and the standby must have a short wait armed, not the full
+    # interval.
+    test "sent during the standby's lock attempt still wakes it", %{
+      conn: conn,
+      postgrex_config: postgrex_config,
+      subscription_name: name
+    } do
+      {:ok, %Storage.Subscription{subscription_id: id}} =
+        Storage.Subscription.subscribe_to_stream(conn, "$all", name, 0, schema: "public")
+
+      holder = start_supervised!({Postgrex, postgrex_config}, id: :holder)
+      assert :ok = Storage.Lock.try_acquire_exclusive_lock(holder, id, schema: "public")
+
+      :ok = TestEventStore.subscribe("$all", name: @standby)
+
+      locks = Process.whereis(Module.concat(@standby, Decree.Store.AdvisoryLocks))
+      :ok = :sys.suspend(locks)
+
+      subscriber = forwarder(:standby)
+
+      attempt =
+        Task.async(fn ->
+          TestEventStore.subscribe_to_all_streams(name, subscriber,
+            name: @standby,
+            retry_interval: @full_interval
+          )
+        end)
+
+      try do
+        Wait.until(5_000, fn ->
+          {:messages, messages} = Process.info(locks, :messages)
+
+          assert Enum.any?(
+                   messages,
+                   &match?({:"$gen_call", _from, {:try_advisory_lock, ^id, _, _, _}}, &1)
+                 )
+        end)
+
+        Postgrex.query!(conn, "SELECT pg_notify($1, $2)", [
+          Storage.Lock.released_channel("public"),
+          Integer.to_string(id)
+        ])
+
+        :ok = TestEventStore.append_to_stream(UUID.uuid4(), 0, EventFactory.create_events(1))
+        assert_receive {:events, [%RecordedEvent{event_number: 1}]}
+      after
+        :sys.resume(locks)
+      end
+
+      {:ok, standby} = Task.await(attempt)
+
+      assert %Subscription{
+               subscribe_timer: {_ref, due_at, _token},
+               subscription: %SubscriptionFsm{state: :initial}
+             } = :sys.get_state(standby)
+
+      wait = due_at - System.monotonic_time(:millisecond)
+
+      assert wait <= 500,
+             "the standby waits #{wait} ms after a release announced during its attempt"
+    end
+
     test "wakes only a standby whose last attempt found the lock taken", %{
       subscription_name: name
     } do
