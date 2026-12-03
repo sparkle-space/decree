@@ -320,6 +320,12 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
 
       assert subscribe_timer(standby) == timer
 
+      # The parked timer must still be well short of firing when the subscriber connects,
+      # or it could subscribe the standby itself and the cancel below would prove nothing.
+      # An expired timer reads `false`, which compares above any integer.
+      remaining = Process.read_timer(ref)
+      assert is_integer(remaining) and remaining >= 1_000
+
       # A second subscriber connects, and its attempt at once takes the lock.
       subscriber = spawn_link(fn -> Process.sleep(:infinity) end)
 
