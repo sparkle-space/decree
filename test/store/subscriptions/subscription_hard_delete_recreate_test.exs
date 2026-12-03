@@ -801,8 +801,8 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
   #
   # Driven through `SubscriptionFsm` directly, each batch notified by hand as the publisher
   # would send it, and every other signal as `Subscription` sends it (`pump/2`). The test
-  # process is also subscribed to the publisher's broadcasts; only the forwarder's tagged
-  # messages are read.
+  # process is also subscribed to the publisher's broadcasts; variants (a) to (f) read only
+  # the forwarder's tagged messages, and (g) to (j) also take the publisher's own.
   describe "case 15: a stream subscription that learns its stream's id after a hard delete" do
     setup do
       wait_for_lock_pool(TestEventStore)
@@ -966,6 +966,215 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
       assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15f")
     end
 
+    # A batch of the deleted stream that arrives after the subscription took the recreated
+    # stream's id: nothing in the batch says which stream it was read from, so the
+    # subscription takes it for the stream it follows now (sparkle-space/sparklespace#9811).
+    #
+    # Each test takes the publisher's own message for the deleted stream's batch: the test
+    # process is the subscription process here, registered with the publisher by
+    # `SubscriptionFsm.subscribe/1` with the subscription's own options, so its mailbox
+    # holds what a `Subscription` would be sent. The message is awaited before the hard
+    # delete, as the publisher's read by the deleted stream's id finds nothing after it, and
+    # held until the subscription knows the recreated id: the batch outlasting the delete.
+    # It is then handled as `Subscription` handles it (`notify_published/2`).
+
+    # Fences a stale batch tracked into `last_received` in a catch-up state, after the
+    # catch-up read took the recreated id: the catch-up never settles.
+    test "(g) the deleted stream's batch arrives between the two catch-up reads after the " <>
+           "subscription followed the stream",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+
+      {fsm, subscriber} = subscribing(context)
+      {fsm, first} = deliver(fsm, subscriber)
+
+      assert numbers(first) == [1, 2, 3],
+             "case 15g: expected the first events [1, 2, 3], received " <>
+               "#{inspect(numbers(first))}; " <> describe_fsm(context, fsm)
+
+      append_and_read(stream_uuid, 3, EventFactory.create_events(3, 3), 4)
+      stale = await_published(stream_uuid, 4)
+
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+      recreated_id = StoreRows.stream_id(%{observer: conn, schema: schema}, stream_uuid)
+
+      # The head check follows the stream. The first catch-up read takes the recreated id and
+      # sends events 1 and 2; with the queue empty it asks for the next read, which the
+      # subscription process runs after the messages already in its mailbox.
+      fsm = fsm |> SubscriptionFsm.check_head() |> pump(1)
+
+      assert %SubscriptionFsm{
+               state: :request_catch_up,
+               data: %SubscriptionState{stream_id: ^recreated_id, last_sent: 2, last_ack: 0}
+             } = fsm,
+             "case 15g: expected the recreated id taken between two catch-up reads; " <>
+               describe_fsm(context, fsm)
+
+      fsm = notify_published(fsm, stale)
+
+      {fsm, received} = deliver(fsm, subscriber)
+
+      fsm = notify_published(fsm, await_published_events(recreated))
+
+      {fsm, more} = deliver(fsm, subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15g")
+    end
+
+    # Fences a stale batch numbered `last_received + 1` enqueued while subscribed, after the
+    # subscription caught up with the recreated stream: the deleted event is delivered.
+    test "(h) the deleted stream's batch, numbered next, arrives after the subscription caught " <>
+           "up with the recreated stream",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+
+      {fsm, subscriber} = subscribing(context)
+      {fsm, first} = deliver(fsm, subscriber)
+
+      assert numbers(first) == [1, 2, 3],
+             "case 15h: expected the first events [1, 2, 3], received " <>
+               "#{inspect(numbers(first))}; " <> describe_fsm(context, fsm)
+
+      append_and_read(stream_uuid, 3, EventFactory.create_events(1, 3), 4)
+      stale = await_published(stream_uuid, 4)
+
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(3, 100))
+      recreated_id = StoreRows.stream_id(%{observer: conn, schema: schema}, stream_uuid)
+
+      {fsm, received} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
+
+      assert %SubscriptionFsm{
+               state: :subscribed,
+               data: %SubscriptionState{
+                 stream_id: ^recreated_id,
+                 last_received: 3,
+                 last_sent: 3,
+                 last_ack: 3
+               }
+             } = fsm,
+             "case 15h: expected to be caught up with the recreated stream at 3; " <>
+               describe_fsm(context, fsm)
+
+      {fsm, more} = fsm |> notify_published(stale) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15h")
+    end
+
+    # Fences a stale batch tracked into `last_received` in a catch-up state, after a
+    # resubscribe took the recreated id: the catch-up never settles. The subscription knew no
+    # id when it lost its lock, so its resubscribe takes the id it reads, the recreated one
+    # (`resubscribe/1`); `initial`'s subscribe would register with the publisher only after
+    # the deleted stream's batch was sent.
+    test "(i) the deleted stream's batch arrives after a resubscribe took the recreated " <>
+           "stream's id",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid} = context
+
+      {fsm, subscriber} = subscribed_without_stream(context)
+
+      %SubscriptionFsm{data: %SubscriptionState{lock_ref: lock_ref}} = fsm
+      fsm = SubscriptionFsm.disconnect(fsm, lock_ref)
+
+      append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+      stale = await_published(stream_uuid, 1)
+
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(2, 100))
+      recreated_id = StoreRows.stream_id(%{observer: conn, schema: schema}, stream_uuid)
+
+      fsm = SubscriptionFsm.subscribe(fsm)
+
+      assert %SubscriptionFsm{
+               state: :request_catch_up,
+               data: %SubscriptionState{stream_id: ^recreated_id, last_received: 0}
+             } = fsm,
+             "case 15i: expected the resubscribe to take the recreated id; " <>
+               describe_fsm(context, fsm)
+
+      fsm = notify_published(fsm, stale)
+
+      {fsm, received} = deliver(fsm, subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ late, recreated, "case 15i")
+    end
+
+    # Fences a stale position notice raising `last_received` while subscribed, after the
+    # subscription caught up with the recreated stream: the catch-up it asks for never
+    # settles. An instance that does not know the deleted stream's event 4 sends a notice for
+    # it, and no events.
+    test "(j) the deleted stream's position notice arrives after the subscription caught up " <>
+           "with the recreated stream",
+         context do
+      %{conn: conn, schema: schema, stream_uuid: stream_uuid, subscription_name: name} =
+        context
+
+      DenyListSerializer.deny([@new_type])
+      on_exit(fn -> DenyListSerializer.allow_all() end)
+
+      start_supervised!({TestEventStore, name: @old, serializer: DenyListSerializer},
+        id: :old_store
+      )
+
+      wait_for_lock_pool(@old)
+
+      append_and_read(stream_uuid, 0, EventFactory.create_events(3))
+
+      subscriber = forwarder(:fsm)
+
+      fsm =
+        stream_uuid
+        |> SubscriptionFsm.new(name,
+          conn: conn,
+          event_store: @old,
+          schema: schema,
+          serializer: DenyListSerializer,
+          buffer_size: 10
+        )
+        |> SubscriptionFsm.connect_subscriber(subscriber, [])
+        |> SubscriptionFsm.subscribe()
+
+      {fsm, first} = deliver(fsm, subscriber)
+
+      assert numbers(first) == [1, 2, 3],
+             "case 15j: expected the first events [1, 2, 3], received " <>
+               "#{inspect(numbers(first))}; " <> describe_fsm(context, fsm)
+
+      :ok = EventStore.append_to_stream(stream_uuid, 3, [new_event(4)])
+      stale = await_published_pending(4)
+
+      :ok = hard_delete(conn, schema, stream_uuid)
+      recreated = append_and_read(stream_uuid, 0, EventFactory.create_events(3, 100))
+      recreated_id = StoreRows.stream_id(%{observer: conn, schema: schema}, stream_uuid)
+
+      {fsm, received} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
+
+      assert %SubscriptionFsm{
+               state: :subscribed,
+               data: %SubscriptionState{
+                 stream_id: ^recreated_id,
+                 last_received: 3,
+                 last_sent: 3,
+                 last_ack: 3
+               }
+             } = fsm,
+             "case 15j: expected to be caught up with the recreated stream at 3; " <>
+               describe_fsm(context, fsm)
+
+      {fsm, more} = fsm |> notify_published(stale) |> deliver(subscriber)
+      {fsm, late} = head_checks(fsm, subscriber)
+
+      assert_only_recreated(context, fsm, received ++ more ++ late, recreated, "case 15j")
+    end
+
     test "(control) a stream created after subscribe, with no hard delete, delivers each " <>
            "event once",
          context do
@@ -1073,6 +1282,76 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
     {fsm, second} = fsm |> SubscriptionFsm.check_head() |> deliver(subscriber)
 
     {fsm, first ++ second}
+  end
+
+  # The next message the publisher sent the test process with a batch of `stream_uuid` that
+  # starts at `first_event_number`, of whatever shape the publisher sends it in. Other
+  # messages stay in the mailbox.
+  defp await_published(stream_uuid, first_event_number) do
+    receive do
+      message
+      when is_tuple(message) and tuple_size(message) >= 2 and elem(message, 0) == :events and
+             is_list(elem(message, 1)) and elem(message, 1) != [] and
+             :erlang.map_get(:stream_uuid, hd(elem(message, 1))) == stream_uuid and
+             :erlang.map_get(:event_number, hd(elem(message, 1))) == first_event_number ->
+        message
+    after
+      5_000 ->
+        flunk(
+          "no published batch of #{inspect(stream_uuid)} starting at #{first_event_number} " <>
+            "arrived within 5s"
+        )
+    end
+  end
+
+  # As `await_published/2`, for the batch that starts with the first of `events` itself,
+  # told from another stream's batch of the same number by its event id.
+  defp await_published_events([%RecordedEvent{} = first | _events]) do
+    %RecordedEvent{stream_uuid: stream_uuid, event_number: number, event_id: event_id} = first
+
+    receive do
+      message
+      when is_tuple(message) and tuple_size(message) >= 2 and elem(message, 0) == :events and
+             is_list(elem(message, 1)) and elem(message, 1) != [] and
+             :erlang.map_get(:stream_uuid, hd(elem(message, 1))) == stream_uuid and
+             :erlang.map_get(:event_number, hd(elem(message, 1))) == number and
+             :erlang.map_get(:event_id, hd(elem(message, 1))) == event_id ->
+        message
+    after
+      5_000 ->
+        flunk(
+          "no published batch of #{inspect(stream_uuid)} starting at event #{number} " <>
+            "#{inspect(event_id)} arrived within 5s"
+        )
+    end
+  end
+
+  # The next position notice the publisher sent the test process for `event_number`, of
+  # whatever shape the publisher sends it in.
+  defp await_published_pending(event_number) do
+    receive do
+      message
+      when is_tuple(message) and tuple_size(message) >= 2 and
+             elem(message, 0) == :events_pending and elem(message, 1) == event_number ->
+        message
+    after
+      5_000 -> flunk("no published position notice for event #{event_number} within 5s")
+    end
+  end
+
+  # What the subscription process does with a message from the publisher: its
+  # `handle_info/2`, with the FSM as its state. Answers the FSM. A cast to catch up and a
+  # head-check timer it may send itself land in the test process's mailbox, where nothing
+  # reads them.
+  defp notify_published(%SubscriptionFsm{data: data} = fsm, message) do
+    %SubscriptionState{stream_uuid: stream_uuid, subscription_name: name} = data
+
+    state = %Subscription{stream_uuid: stream_uuid, subscription_name: name, subscription: fsm}
+
+    assert {:noreply, %Subscription{subscription: %SubscriptionFsm{} = fsm}} =
+             Subscription.handle_info(message, state)
+
+    fsm
   end
 
   defp assert_only_recreated(context, fsm, received, expected, label) do
