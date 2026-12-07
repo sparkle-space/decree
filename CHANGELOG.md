@@ -1,8 +1,10 @@
 # Changelog
 
-decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.6.0` to take patches only.
+decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.7.0` to take patches only.
 
 ## Unreleased
+
+## 0.7.0 (2026-12-07)
 
 A behaviour callers rely on changes, so the next release is a minor: a typed decode keeps nested map keys as strings. No public function is removed or renamed, and no store schema changes.
 
