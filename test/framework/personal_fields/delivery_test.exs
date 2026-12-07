@@ -79,7 +79,8 @@ defmodule Decree.PersonalFields.DeliveryTest do
 
       start_supervised!({OpaqueHandler, start_from: :origin})
 
-      assert_receive {:opaque, %Registered{email: %{"$pf": 1}}, metadata}
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert_receive {:opaque, %Registered{email: %{"$pf" => 1}}, metadata}
       assert %{"$pf" => 1} = metadata["password_hash"]
       assert Keys.lookups(subject) == before
 
@@ -379,7 +380,8 @@ defmodule Decree.PersonalFields.DeliveryTest do
       log = failing_run(LeakyReporting)
 
       assert_received {:error_handed, {:error, {:bad, ^plaintext}}, event, failure_context}
-      assert %Leak{email: %{"$pf": 1}} = event
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert %Leak{email: %{"$pf" => 1}} = event
       assert %FailureContext{metadata: %{stream_id: ^stream}} = failure_context
       refute inspect(event, limit: :infinity) =~ "secret.example"
 

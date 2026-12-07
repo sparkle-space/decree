@@ -156,7 +156,8 @@ defmodule Decree.PersonalFields.RetiredTest do
     end
 
     test "decrypts through decrypt_recorded_event/2, body and metadata", %{stream: stream} do
-      assert [%RecordedEvent{data: %EmailRetired{email: %{"$pf": 1}}} = recorded] = read(stream)
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %EmailRetired{email: %{"$pf" => 1}}} = recorded] = read(stream)
       assert %{"$pf" => 1} = recorded.metadata["email"]
 
       assert {:ok, %RecordedEvent{data: data, metadata: metadata}} = decrypt(recorded)
@@ -464,7 +465,8 @@ defmodule Decree.PersonalFields.RetiredTest do
     end
 
     test "carries the envelope, which decrypts after upcasting", %{stream: stream} do
-      assert [%RecordedEvent{data: %RetiredRenamed{email: %{"$pf": 1}}} = recorded] =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %RetiredRenamed{email: %{"$pf" => 1}}} = recorded] =
                read(stream)
 
       assert recorded.event_type == to_string(RetiredBeforeRename)
