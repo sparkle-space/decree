@@ -60,7 +60,8 @@ defmodule Decree.Serialization.JsonDecoderTest do
       Parse the children structs.
       """
       def decode(%ParentEvent{children: children} = event) do
-        %ParentEvent{event | children: Enum.map(children, &struct(Child, &1))}
+        # A nested map decodes with string keys (no atom is made from payload keys).
+        %ParentEvent{event | children: Enum.map(children, &%Child{name: &1["name"]})}
       end
     end
   end

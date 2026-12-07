@@ -95,7 +95,8 @@ defmodule Decree.PersonalFields.RehydrationTest do
       dispatch!(stream, %Unfolded{user_id: subject, email: email()})
       stop_resident(stream)
 
-      assert %Account{unfolded: %{"$pf": 1}} = Aggregate.aggregate_state(App, Account, stream)
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert %Account{unfolded: %{"$pf" => 1}} = Aggregate.aggregate_state(App, Account, stream)
     end
 
     test "an unknown key on an event it does not list does not lock it", context do

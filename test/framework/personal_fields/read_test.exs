@@ -34,7 +34,8 @@ defmodule Decree.PersonalFields.ReadTest do
       assert [%RecordedEvent{data: %Registered{email: stored}, metadata: metadata} = recorded] =
                read(stream)
 
-      assert %{"$pf": 1} = stored
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert %{"$pf" => 1} = stored
       assert %{"$pf" => 1} = metadata["password_hash"]
 
       assert {:ok, %RecordedEvent{data: ^event, metadata: decrypted}} = decrypt(recorded)
@@ -186,10 +187,11 @@ defmodule Decree.PersonalFields.ReadTest do
         member_email: email("member")
       })
 
-      assert [%RecordedEvent{data: %TwoSubjects{owner_email: %{"$pf": 1}, member_email: nil}}] =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %TwoSubjects{owner_email: %{"$pf" => 1}, member_email: nil}}] =
                read(other)
 
-      assert [%RecordedEvent{data: %TwoSubjects{member_email: %{"$pf": 1}}}] = read(stream)
+      assert [%RecordedEvent{data: %TwoSubjects{member_email: %{"$pf" => 1}}}] = read(stream)
     end
 
     test "decrypt_recorded_event/2 gives one nil and one plaintext", %{stream: stream} do
@@ -218,7 +220,8 @@ defmodule Decree.PersonalFields.ReadTest do
 
       dispatch!(stream, %PassedThrough{user_id: subject, email: email()})
 
-      assert [%RecordedEvent{data: %PassedThrough{version: 2, email: %{"$pf": 1}}} = recorded] =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %PassedThrough{version: 2, email: %{"$pf" => 1}}} = recorded] =
                read(stream)
 
       assert {:ok, %RecordedEvent{data: %PassedThrough{email: "alice@secret.example"}}} =
@@ -238,7 +241,8 @@ defmodule Decree.PersonalFields.ReadTest do
 
       dispatch!(stream, %BeforeRename{user_id: subject, email: email()})
 
-      assert [%RecordedEvent{data: %Renamed{email: %{"$pf": 1}}} = recorded] = read(stream)
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %Renamed{email: %{"$pf" => 1}}} = recorded] = read(stream)
       assert recorded.event_type == to_string(BeforeRename)
 
       assert {:ok, %RecordedEvent{data: %Renamed{email: "alice@secret.example"}}} =

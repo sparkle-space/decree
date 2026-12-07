@@ -20,22 +20,44 @@ if Code.ensure_loaded?(Jason) do
 
     @doc """
     Deserialize given JSON binary data to the expected type.
+
+    With a `:type`, the top-level keys that name a field of the type's struct map onto that
+    field, and an unknown top-level key is dropped, as before. Nested maps keep string keys.
+    No atom is created from payload data. Without a `:type` (metadata), every key stays a
+    string.
     """
     @impl Serializer
     def deserialize(binary, config \\ [])
 
     def deserialize(binary, config) do
-      {type, opts} =
+      type =
         case Keyword.get(config, :type) do
-          nil -> {nil, []}
-          type -> {TypeProvider.to_struct(type), [keys: :atoms]}
+          nil -> nil
+          type -> TypeProvider.to_struct(type)
         end
 
       binary
-      |> Jason.decode!(opts)
+      |> Jason.decode!()
+      |> top_level_fields(type)
       |> to_struct(type)
       |> JsonDecoder.decode()
     end
+
+    defp top_level_fields(data, nil), do: data
+
+    defp top_level_fields(data, struct) when is_map(data) do
+      by_name =
+        struct
+        |> Map.keys()
+        |> Enum.reject(&(&1 == :__struct__))
+        |> Map.new(&{Atom.to_string(&1), &1})
+
+      for {key, value} <- data, Map.has_key?(by_name, key), into: %{} do
+        {Map.fetch!(by_name, key), value}
+      end
+    end
+
+    defp top_level_fields(data, _struct), do: data
 
     @doc """
     Whether the configured `Decree.EventStore.TypeProvider` can build the type, as

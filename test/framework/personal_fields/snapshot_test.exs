@@ -66,7 +66,8 @@ defmodule Decree.PersonalFields.SnapshotTest do
 
       assert state == account(subject)
 
-      assert {:ok, %SnapshotData{data: %Account{links: [%{provider_uid: %{"$pf": 1}}]}}} =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert {:ok, %SnapshotData{data: %Account{links: [%{"provider_uid" => %{"$pf" => 1}}]}}} =
                stored_snapshot(stream)
 
       assert [row] = rows(conn, "versioned_snapshots", "data")
@@ -78,10 +79,11 @@ defmodule Decree.PersonalFields.SnapshotTest do
 
       assert {:ok, _snapshotting} = take(stream, account(subject))
 
-      assert {:ok, %SnapshotData{data: %Account{links: [%{provider_uid: stored}]}}} =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert {:ok, %SnapshotData{data: %Account{links: [%{"provider_uid" => envelope}]}}} =
                stored_snapshot(stream)
 
-      envelope = Map.new(stored, fn {key, value} -> {Atom.to_string(key), value} end)
+      assert %{"$pf" => 1} = envelope
       {_key_id, key} = Keys.key(subject)
       {:ok, parsed} = PersonalFields.Envelope.parse(envelope)
 
@@ -201,9 +203,10 @@ defmodule Decree.PersonalFields.SnapshotTest do
     test "decrypts after the decoder has run", %{stream: stream, subject: subject} do
       assert {:ok, _snapshotting} = take(stream, account(subject))
 
+      # A state restored from a snapshot keeps string keys in its nested maps.
       assert %Aggregate{
                aggregate_version: 1,
-               aggregate_state: %Account{links: [%{provider_uid: "uid-at-provider"}]}
+               aggregate_state: %Account{links: [%{"provider_uid" => "uid-at-provider"}]}
              } = populate(stream)
     end
 
@@ -247,8 +250,10 @@ defmodule Decree.PersonalFields.SnapshotTest do
 
       :ok = EventStore.record_snapshot(App, snapshot)
 
-      assert %Aggregate{aggregate_state: %Account{links: [%{provider_uid: "uid-at-provider"}]}} =
-               populate(stream)
+      # A state restored from a snapshot keeps string keys in its nested maps.
+      assert %Aggregate{
+               aggregate_state: %Account{links: [%{"provider_uid" => "uid-at-provider"}]}
+             } = populate(stream)
 
       assert [{:telemetry, _event, %{}, %{event_type: "snapshot", field: field}}] =
                flush_telemetry()
@@ -315,9 +320,11 @@ defmodule Decree.PersonalFields.SnapshotTest do
     defp with_email(subject), do: %Account{account(subject, []) | email: email()}
 
     defp stored_email(stream) do
-      assert {:ok, %SnapshotData{data: %Account{email: stored}}} = stored_snapshot(stream)
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert {:ok, %SnapshotData{data: %Account{email: %{"$pf" => 1} = stored}}} =
+               stored_snapshot(stream)
 
-      Map.new(stored, fn {key, value} -> {Atom.to_string(key), value} end)
+      stored
     end
 
     defp record(stream, state) do
@@ -448,10 +455,11 @@ defmodule Decree.PersonalFields.SnapshotTest do
     test "a list value can't move to the scalar", %{stream: stream, subject: subject} do
       assert {:ok, _snapshotting} = take(stream, account(subject))
 
-      assert {:ok, %SnapshotData{data: %Account{links: [%{provider_uid: stored}]}}} =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert {:ok, %SnapshotData{data: %Account{links: [%{"provider_uid" => envelope}]}}} =
                stored_snapshot(stream)
 
-      envelope = Map.new(stored, fn {key, value} -> {Atom.to_string(key), value} end)
+      assert %{"$pf" => 1} = envelope
 
       record(stream, %Account{account(subject, []) | email: envelope})
 
@@ -492,10 +500,11 @@ defmodule Decree.PersonalFields.SnapshotTest do
     test "can't move into an event", %{stream: stream, subject: subject} do
       assert {:ok, _snapshotting} = take(stream, account(subject))
 
-      assert {:ok, %SnapshotData{data: %Account{links: [%{provider_uid: stored}]}}} =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert {:ok, %SnapshotData{data: %Account{links: [%{"provider_uid" => envelope}]}}} =
                stored_snapshot(stream)
 
-      envelope = Map.new(stored, fn {key, value} -> {Atom.to_string(key), value} end)
+      assert %{"$pf" => 1} = envelope
 
       store_raw!(stream, %Linked{user_id: subject, provider: "p", provider_uid: envelope})
 

@@ -1113,7 +1113,8 @@ defmodule Decree.PersonalFields.KeyStreamTest do
 
       refute stored =~ email()
 
-      assert [%RecordedEvent{data: %Registered{email: %{"$pf": 1, k: ^key_id}}} = event] =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %Registered{email: %{"$pf" => 1, "k" => ^key_id}}} = event] =
                EventStore.stream_forward(@app, stream) |> Enum.to_list()
 
       assert %Account{email: read} = fold(stream)
@@ -1189,7 +1190,8 @@ defmodule Decree.PersonalFields.KeyStreamTest do
       assert %Head{version: 2, key_id: ^key_id, master_tag: @tag_v2} = head!(subject)
       assert LedgerKeys.lookup(subject) == {:ok, key_id, key}
 
-      assert [%RecordedEvent{data: %Registered{email: %{k: ^key_id}}} = event] =
+      # A decoded nested map keeps string keys (no atom is made from payload keys).
+      assert [%RecordedEvent{data: %Registered{email: %{"k" => ^key_id}}} = event] =
                EventStore.stream_forward(@app, stream) |> Enum.to_list()
 
       assert %Account{email: read} = fold(stream)

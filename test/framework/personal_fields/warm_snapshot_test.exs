@@ -33,15 +33,19 @@ defmodule Decree.PersonalFields.WarmSnapshotTest do
     refute row =~ "uid-at-provider"
     refute row =~ "secret.example"
 
+    # A decoded nested map keeps string keys (no atom is made from payload keys).
     assert {:ok,
             %SnapshotData{
               source_version: 2,
               snapshot_version: 4,
-              data: %Account{links: [%{provider_uid: %{"$pf": 1}}]}
+              data: %Account{links: [%{"provider_uid" => %{"$pf" => 1}}]}
             }} = EventStore.read_snapshot(App, stream, 4)
 
-    assert %Account{links: [%{provider_uid: "uid-at-provider"}], email: "alice@secret.example"} =
-             AggregateProcess.aggregate_state(App, Account, stream)
+    # A state restored from a snapshot keeps string keys in its nested maps.
+    assert %Account{
+             links: [%{"provider_uid" => "uid-at-provider"}],
+             email: "alice@secret.example"
+           } = AggregateProcess.aggregate_state(App, Account, stream)
   end
 
   test "an unreadable key answers its error, and records nothing", context do
