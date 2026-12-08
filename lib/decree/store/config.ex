@@ -148,6 +148,15 @@ defmodule Decree.Store.Config do
     :username
   ]
 
+  @doc """
+  The options of `config`, an event store's parsed config, that `Postgrex.start_link/1` takes
+  to connect to the store's database: host, credentials, SSL and the like.
+
+  Use it to open a connection of the caller's own to the store's database, for instance a
+  single session for `Decree.Store.Locks`. It keeps the config's own pool options, such as
+  `:pool_size`, and sets no name: put `pool_size: 1` for a single session.
+  """
+  @spec default_postgrex_opts(keyword()) :: keyword()
   def default_postgrex_opts(config) do
     Keyword.take(config, @postgrex_connection_opts)
   end

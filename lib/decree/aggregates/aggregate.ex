@@ -441,7 +441,43 @@ defmodule Decree.Aggregates.Aggregate do
     GenServer.call(name, :take_snapshot, timeout)
   end
 
-  @doc false
+  @doc """
+  The state the running aggregate process `pid` holds.
+
+  It asks that process only. It never folds the state from the store, and starts no process:
+  use it when the caller has already found the process, for instance with `name/3` and
+  `Decree.Registration.whereis_name/2`, and must read the state of that process and no other,
+  even when another one is started under the same name meanwhile. `aggregate_state/4` reads by
+  the aggregate's identity instead, and folds from the store when no process runs.
+
+  When the process has stopped it exits as `GenServer.call/3` does, with
+  `{:noproc, {GenServer, :call, args}}`, and with `{:timeout, ...}` when the process does not
+  answer within `timeout` milliseconds (5 000 by default). As any call to the process does,
+  the read restarts the timeout its lifespan set (`Decree.Aggregates.AggregateLifespan`).
+
+  `pid` must be the pid of a `Decree.Aggregates.Aggregate` process: nothing checks that it
+  is. The state may hold decrypted personal values (`Decree.PersonalFields`).
+  """
+  @spec running_state(pid()) :: state()
+  @spec running_state(pid(), timeout()) :: state()
+  def running_state(pid, timeout \\ 5_000)
+      when is_pid(pid) and ((is_integer(timeout) and timeout >= 0) or timeout == :infinity) do
+    GenServer.call(pid, :aggregate_state, timeout)
+  end
+
+  @doc """
+  Stop the running aggregate process for `aggregate_uuid`, and wait until it has stopped.
+
+  The process stops with the reason `:normal`, as its lifespan stops it. The next command to
+  the aggregate opens a new process, which folds its state from the store (snapshot first),
+  and `aggregate_state/4` folds from the store until then. A command sent to the process while
+  it stops is retried by the dispatcher, within the command's retry attempts, as for an
+  aggregate its lifespan stopped.
+
+  Answers `:ok`. When no process is running for the aggregate on this node's registry it
+  exits with `{:noproc, {GenServer, :stop, args}}`, as `GenServer.stop/3` does.
+  """
+  @spec shutdown(Decree.Application.t(), module(), uuid()) :: :ok
   def shutdown(application, aggregate_module, aggregate_uuid) do
     name = via_name(application, aggregate_module, aggregate_uuid)
     GenServer.stop(name)
