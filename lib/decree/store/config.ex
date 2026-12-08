@@ -148,6 +148,16 @@ defmodule Decree.Store.Config do
     :username
   ]
 
+  @doc """
+  The options of `config`, an event store's parsed config, that `Postgrex.start_link/1` takes
+  to connect to the store's database: host, credentials, SSL and the like.
+
+  Use it to open a connection of the caller's own to the store's database. It keeps the
+  config's own pool options, such as `:pool_size`, and sets no name. It does not apply the
+  session-mode endpoint: for a session that holds advisory locks, use
+  `advisory_locks_postgrex_opts/1`.
+  """
+  @spec default_postgrex_opts(keyword()) :: keyword()
   def default_postgrex_opts(config) do
     Keyword.take(config, @postgrex_connection_opts)
   end
@@ -176,11 +186,17 @@ defmodule Decree.Store.Config do
   end
 
   @doc """
-  Stop the Postgrex process when the database connection is lost.
+  The options of `config`, an event store's parsed config, that `Postgrex.start_link/1` takes
+  to open a session for advisory locks: the connection the store takes its own locks on.
 
-  Stopping the process allows a subscription to be notified when it has lost its
-  advisory lock.
+  It is a single session (`pool_size: 1`), on the session-mode endpoint when the config names
+  one (`session_mode_url`), so that a lock is taken and released on the same database
+  session even when the store's main URL goes through a transaction pooler. The Postgrex
+  process stops when the database connection is lost, instead of connecting again: the
+  session's locks are lost with it, and the holder learns so. Open the session a caller passes
+  to `Decree.Store.Locks` with it.
   """
+  @spec advisory_locks_postgrex_opts(keyword()) :: keyword()
   def advisory_locks_postgrex_opts(config) do
     config
     |> session_mode_pool_config()
