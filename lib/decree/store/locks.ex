@@ -36,7 +36,9 @@ defmodule Decree.Store.Locks do
   it.
   """
 
-  alias Decree.Store.Storage
+  require Logger
+
+  alias Decree.Store.{LogTerms, Storage}
 
   # The key the store's migration takes its lock under (`Decree.Store.Tasks.Migrate`). A
   # subscription row's id is never negative.
@@ -75,11 +77,43 @@ defmodule Decree.Store.Locks do
   hold the lock releases nothing, and Postgres logs a warning. Answers `{:error, reason}`
   when the query fails. Raises an `ArgumentError` when `:schema` is missing or an option is
   unknown.
+
+  A subscription's lock that the session held is then announced, as the store announces its
+  own releases, so that a standby instance of the subscription, which found the lock taken,
+  tries to take it at once rather than after its retry interval. The announcement is best
+  effort: when it fails, the lock is still released, a warning is logged, and a standby takes
+  the lock after its retry interval.
   """
   @spec unlock(Postgrex.conn(), lock(), [option()]) :: :ok | {:error, term()}
   def unlock(conn, lock, opts) when is_list(opts) do
-    Storage.Lock.unlock(conn, key(lock), query_opts(opts, :unlock))
+    key = key(lock)
+    opts = query_opts(opts, :unlock)
+
+    case Storage.Lock.release(conn, key, opts) do
+      {:ok, true} -> announce_release(conn, lock, key, opts)
+      {:ok, false} -> :ok
+      {:error, _error} = reply -> reply
+    end
   end
+
+  # On the session that just unlocked the key, so a standby can only hear of it after the
+  # unlock.
+  defp announce_release(conn, {:subscription, _id}, key, opts) do
+    case Storage.Lock.notify_released(conn, key, opts) do
+      :ok ->
+        :ok
+
+      {:error, error} ->
+        Logger.warning(
+          "Advisory lock released, but its release was not announced to standbys, due to: " <>
+            inspect(LogTerms.reduce(error))
+        )
+
+        :ok
+    end
+  end
+
+  defp announce_release(_conn, :migrations, _key, _opts), do: :ok
 
   defp key({:subscription, subscription_id})
        when is_integer(subscription_id) and subscription_id >= 0,
