@@ -2375,9 +2375,13 @@ defmodule Decree.Store do
   once more. Its releases are not announced to standbys: an instance waiting for the fresh
   row's lock takes it at its next retry.
 
-  A raise or exit in `:while_fenced` releases both locks, closes the connection and is let
-  through. The call exits when the connection cannot be opened, or is lost, since its locks
-  then no longer hold. Any other database error is answered as `{:error, reason}`.
+  Before it calls `:while_fenced` it reads both locks back. A session lost meanwhile (a
+  terminated backend, a failover) took its locks with it, and the connection may have
+  connected again on a new session that holds neither, so it then answers
+  `{:error, :lock_lost}` without calling `:while_fenced`; the fresh row is kept. A session
+  lost while `:while_fenced` runs is not detected. A raise or exit in `:while_fenced`
+  releases both locks, closes the connection and is let through. Any database error is
+  answered as `{:error, reason}`.
 
   Options:
 
@@ -2407,6 +2411,7 @@ defmodule Decree.Store do
                  new_subscription_id: pos_integer()
                }}
               | {:error, {:subscription_locked, pos_integer()}}
+              | {:error, :lock_lost}
               | {:error, term}
 
   @doc """

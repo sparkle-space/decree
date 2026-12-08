@@ -23,8 +23,8 @@ defmodule Decree.Store.Storage.SubscriptionReset do
     query_opts = [schema: schema, timeout: Keyword.fetch!(opts, :timeout)]
 
     # A session of its own, in session mode, as the store's lock connection: its advisory
-    # locks are the fence. It stops, and so exits the linked caller, when the connection is
-    # lost, since the locks are lost with it.
+    # locks are the fence. A lost session takes its locks with it, and the pool may connect
+    # again on a new one, so the locks are read back before `:while_fenced` runs.
     {:ok, conn} = Postgrex.start_link(Config.advisory_locks_postgrex_opts(config))
 
     try do
@@ -32,7 +32,8 @@ defmodule Decree.Store.Storage.SubscriptionReset do
         try do
           deadline = System.monotonic_time(:millisecond) + wait_timeout_ms
 
-          with :ok <- take_old_lock(conn, old_id, deadline, poll_interval_ms, query_opts) do
+          with :ok <- take_old_lock(conn, old_id, deadline, poll_interval_ms, query_opts),
+               :ok <- still_held(conn, [old_id, new_id], query_opts) do
             if while_fenced, do: while_fenced.()
 
             {:ok, %{old_subscription_id: old_id, new_subscription_id: new_id}}
@@ -42,7 +43,7 @@ defmodule Decree.Store.Storage.SubscriptionReset do
         end
       end
     after
-      GenServer.stop(conn)
+      close(conn)
     end
   end
 
@@ -127,6 +128,28 @@ defmodule Decree.Store.Storage.SubscriptionReset do
       {:error, _error} = reply ->
         reply
     end
+  end
+
+  # `:ok` when this session holds every key, or `{:error, :lock_lost}` when it does not: the
+  # session that took them was lost, and the pool's new one holds none.
+  defp still_held(conn, ids, query_opts) do
+    ids = Enum.filter(ids, &is_integer/1)
+
+    case Lock.held_keys(conn, ids, query_opts) do
+      {:ok, held} ->
+        if Enum.all?(ids, &MapSet.member?(held, &1)), do: :ok, else: {:error, :lock_lost}
+
+      {:error, _error} = reply ->
+        reply
+    end
+  end
+
+  # Unlinked first, so a caller that traps exits gets no exit message from it.
+  defp close(conn) do
+    Process.unlink(conn)
+    GenServer.stop(conn)
+  catch
+    :exit, _reason -> :ok
   end
 
   # Unlocks each key the session may hold, without announcing it. Closing the connection
