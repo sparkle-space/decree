@@ -106,7 +106,7 @@ defmodule Decree.Snapshotting do
 
   @doc """
   Record `source_state` as the source's snapshot at `source_version`, the number of the last
-  event the state has applied.
+  event the state has applied: a non-negative integer.
 
   Recorded as the source's row at the settings' snapshot version, replacing only that
   version's row. It records whether or not the settings have a `:snapshot_every`, and
@@ -121,7 +121,7 @@ defmodule Decree.Snapshotting do
   """
   @spec take_snapshot(t(), non_neg_integer(), struct()) :: {:ok, t()} | {:error, term()}
   def take_snapshot(%Snapshotting{} = snapshotting, source_version, source_state)
-      when is_number(source_version) do
+      when is_integer(source_version) and source_version >= 0 do
     %Snapshotting{
       application: application,
       source_uuid: source_uuid,
