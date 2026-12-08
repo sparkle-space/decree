@@ -386,6 +386,7 @@ defmodule Decree.Aggregates.Aggregate do
   process has applied every stored event; `durable_state/3` folds the state from the store
   instead.
   """
+  @spec aggregate_version(Decree.Application.t(), module(), uuid()) :: non_neg_integer()
   @spec aggregate_version(Decree.Application.t(), module(), uuid(), timeout()) ::
           non_neg_integer()
   def aggregate_version(application, aggregate_module, aggregate_uuid, timeout \\ 5_000) do

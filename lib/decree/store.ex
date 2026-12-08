@@ -2365,7 +2365,8 @@ defmodule Decree.Store do
        `:poll_interval_ms` until `:wait_timeout_ms` has passed. Taking the old lock, rather
        than seeing it free, also shuts out an instance that read the old row before the
        delete and would lock its id after.
-    3. Holding both locks, it calls `:while_fenced`, when given.
+    3. Holding both locks, it calls `:while_fenced`, when given, and reads both locks back
+       once it returns.
     4. It releases both locks and closes the connection, and answers
        `{:ok, %{old_subscription_id: id | nil, new_subscription_id: id}}`. The next
        subscriber to the fresh row replays from the origin.
@@ -2384,7 +2385,11 @@ defmodule Decree.Store do
   terminated backend, a failover) took its locks with it, and the connection may have
   connected again on a new session that holds neither, so it then answers
   `{:error, :lock_lost}` without calling `:while_fenced`; the fresh row is kept. A session
-  lost while `:while_fenced` runs is not detected. A raise or exit in `:while_fenced`
+  lost while `:while_fenced` runs is found when it returns: the locks read back are gone, or
+  cannot be read, and it answers `{:error, :lock_lost_while_fenced}`. The callback has then
+  run, and its effects stand, but no lock fenced it from the moment the session was lost, so
+  an instance may have delivered the subscription meanwhile; the fresh row is kept. The
+  callback is not stopped when the session is lost. A raise or exit in `:while_fenced`
   releases both locks, closes the connection and is let through. A database error is
   answered as `{:error, reason}`. The connection is linked to the caller, so a connection
   that cannot connect, or stops, may exit the call instead.
@@ -2419,6 +2424,7 @@ defmodule Decree.Store do
                }}
               | {:error, {:subscription_locked, pos_integer()}}
               | {:error, :lock_lost}
+              | {:error, :lock_lost_while_fenced}
               | {:error, term}
 
   @doc """

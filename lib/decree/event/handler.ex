@@ -1601,6 +1601,7 @@ defmodule Decree.Event.Handler do
   Pass it to `Decree.Registration.whereis_name/2` to find the process. The name is a term to
   pass on, not to build or match: its shape is not part of the contract.
   """
+  @spec name(Decree.Application.t(), String.t()) :: term()
   @spec name(Decree.Application.t(), String.t(), non_neg_integer() | nil) :: term()
   def name(application, handler_name, index \\ nil)
   def name(application, handler_name, nil), do: {application, __MODULE__, handler_name}

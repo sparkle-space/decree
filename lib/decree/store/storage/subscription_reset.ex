@@ -30,7 +30,8 @@ defmodule Decree.Store.Storage.SubscriptionReset do
 
     # A session of its own, in session mode, as the store's lock connection: its advisory
     # locks are the fence. A lost session takes its locks with it, and the pool may connect
-    # again on a new one, so the locks are read back before `:while_fenced` runs.
+    # again on a new one, so the locks are read back before `:while_fenced` runs, and again
+    # after it returns.
     {:ok, conn} = Postgrex.start_link(Config.advisory_locks_postgrex_opts(config))
 
     try do
@@ -41,9 +42,9 @@ defmodule Decree.Store.Storage.SubscriptionReset do
 
           with :ok <- take_old_lock(conn, old_id, deadline, poll_interval_ms, query_opts),
                :ok <- still_held(conn, [old_id, new_id], query_opts) do
-            if while_fenced, do: while_fenced.()
-
-            {:ok, %{old_subscription_id: old_id, new_subscription_id: new_id}}
+            with :ok <- run_fenced(conn, while_fenced, [old_id, new_id], query_opts) do
+              {:ok, %{old_subscription_id: old_id, new_subscription_id: new_id}}
+            end
           end
         after
           release(conn, [old_id, new_id], query_opts)
@@ -173,6 +174,19 @@ defmodule Decree.Store.Storage.SubscriptionReset do
 
       {:error, _error} = reply ->
         reply
+    end
+  end
+
+  # Runs the callback, then reads the locks back: a session lost while it ran (the locks gone,
+  # or not readable on a dead socket) means the work may not have been fenced throughout.
+  defp run_fenced(_conn, nil, _ids, _query_opts), do: :ok
+
+  defp run_fenced(conn, while_fenced, ids, query_opts) do
+    while_fenced.()
+
+    case still_held(conn, ids, query_opts) do
+      :ok -> :ok
+      {:error, _reason} -> {:error, :lock_lost_while_fenced}
     end
   end
 
