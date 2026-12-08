@@ -175,6 +175,21 @@ defmodule Decree.AggregateControlApiTest do
                Snapshotting.read_snapshot(Snapshotting.new(DefaultApp, uuid, snapshot_every: 0))
     end
 
+    test "Snapshotting.take_snapshot/3 takes a non-negative integer version only" do
+      uuid = UUID.uuid4()
+      append_items(uuid, 3)
+      snapshotting = snapshotting(uuid)
+
+      # `apply/3` keeps the compiler's type check out of the refused versions.
+      for version <- [-1, 1.5] do
+        assert_raise FunctionClauseError, fn ->
+          apply(Snapshotting, :take_snapshot, [snapshotting, version, %ExampleAggregate{}])
+        end
+      end
+
+      assert {:error, :snapshot_not_found} = Snapshotting.read_snapshot(snapshotting)
+    end
+
     test "Snapshotting.take_snapshot/3 answers :stream_not_found for a source with no stream" do
       assert {:error, :stream_not_found} =
                Snapshotting.take_snapshot(snapshotting(UUID.uuid4()), 1, %ExampleAggregate{})

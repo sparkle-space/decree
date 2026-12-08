@@ -189,6 +189,19 @@ defmodule Decree.Store.LocksTest do
     assert :ok = Locks.unlock(conn, :migrations, schema: "public", timeout: 1_000)
   end
 
+  test "a session that is gone answers {:error, reason}, and does not exit", %{
+    postgrex_config: postgrex_config
+  } do
+    {:ok, conn} = Postgrex.start_link(Keyword.put(postgrex_config, :pool_size, 1))
+    Process.unlink(conn)
+    :ok = GenServer.stop(conn)
+
+    for lock <- [{:subscription, random_id()}, :migrations] do
+      assert {:error, _reason} = Locks.try_lock(conn, lock, schema: "public")
+      assert {:error, _reason} = Locks.unlock(conn, lock, schema: "public")
+    end
+  end
+
   test "a lock other than {:subscription, id} or :migrations raises", %{
     postgrex_config: postgrex_config
   } do
