@@ -102,6 +102,8 @@ defmodule Decree.PublicApiTest do
   end
 
   describe "Handler.subscription_name/1" do
+    doctest Handler, only: [subscription_name: 1]
+
     test "is the name the handler's subscription row is keyed by" do
       assert %{start: {OneHandler, :start_link, [opts]}} = OneHandler.child_spec([])
       assert Handler.subscription_name(Keyword.fetch!(opts, :name)) == "PublicApiTest.OneHandler"

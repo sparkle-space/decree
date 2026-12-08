@@ -312,9 +312,18 @@ defmodule Decree.Aggregate do
     end
   end
 
-  @doc false
-  # The definition's options, or nil for a module that declares none or does not
-  # `use Decree.Aggregate`.
+  @doc """
+  The snapshot options `aggregate_module`'s own definition declares
+  (`use Decree.Aggregate, snapshot: [...]`), as `[snapshot_every: every, snapshot_version:
+  version]`, with the version 1 when the definition leaves it out. Answers nil for a module
+  that declares no `snapshot:`, does not `use Decree.Aggregate`, or does not load.
+
+  It reads the compiled module only, never the application's `snapshotting:` config, so it
+  answers without the application started. `snapshot_options/2` answers the options in
+  force, the config fallback included.
+  """
+  @spec declared(module()) ::
+          [snapshot_every: pos_integer(), snapshot_version: non_neg_integer()] | nil
   def declared(aggregate_module), do: definition(aggregate_module, :snapshot)
 
   @doc """

@@ -33,7 +33,17 @@ defmodule Decree.Registration do
     adapter.start_child(adapter_meta, name, supervisor, child_spec)
   end
 
-  @doc false
+  @doc """
+  The pid registered under `name` in `application`'s process registry, or `:undefined` when
+  none is.
+
+  decree registers its processes through a `{:via, ...}` tuple, so `Process.whereis/1` does
+  not find them. Take `name` from `Decree.Aggregates.Aggregate.name/3` for an aggregate, or
+  from `Decree.Event.Handler.name/3` for an event handler. The lookup is the registry
+  adapter's (`Decree.Registration.Adapter`): with the default local registry it finds
+  processes on this node only.
+  """
+  @spec whereis_name(application, term()) :: pid() | :undefined
   def whereis_name(application, name) do
     {adapter, adapter_meta} = Application.registry_adapter(application)
 
