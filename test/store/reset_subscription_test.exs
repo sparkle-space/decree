@@ -302,6 +302,37 @@ defmodule Decree.Store.ResetSubscriptionTest do
         refute_received :fenced
       end
 
+      for {state, settle_ms} <- [
+            {"before its connection connects again", 0},
+            {"once it has connected again", 1_500}
+          ] do
+        test "answers :lock_lost_while_fenced when its session is lost during :while_fenced, #{state}",
+             context do
+          %{store: store, schema: schema, observer: observer} = context
+          name = UUID.uuid4()
+          settle_ms = unquote(settle_ms)
+
+          {:ok, %{new_subscription_id: old_id}} = store.reset_subscription(@all, name)
+
+          # The fenced work loses the reset's session: its locks go with it, and a subscriber
+          # could take the fresh row's lock before the work is done.
+          lose_session = fn ->
+            {new_id, 0} = row(observer, schema, @all, name)
+            assert new_id != old_id
+            terminate_backend(observer, lock_holder(observer, schema, new_id))
+            Wait.until(2_000, fn -> assert lock_free?(observer, schema, new_id) end)
+            Process.sleep(settle_ms)
+          end
+
+          assert {:error, :lock_lost_while_fenced} =
+                   store.reset_subscription(@all, name, while_fenced: lose_session)
+
+          # The fresh row is kept.
+          assert {new_id, 0} = row(observer, schema, @all, name)
+          assert new_id != old_id
+        end
+      end
+
       test "waits for a reset that replaced the row while it was blocked on the row", context do
         %{store: store, schema: schema, observer: observer, config: config} = context
         name = UUID.uuid4()

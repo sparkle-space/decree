@@ -89,9 +89,17 @@ defmodule Decree.PublicApiTest do
       end
     end
 
-    test "the arities with a default are exported" do
-      assert function_exported?(Aggregate, :aggregate_version, 3)
-      assert function_exported?(Handler, :name, 2)
+    for {module, name, arity} <- [{Aggregate, :aggregate_version, 3}, {Handler, :name, 2}] do
+      test "#{inspect(module)}.#{name}/#{arity}, an arity with a default, is exported, with a spec" do
+        module = unquote(module)
+        name = unquote(name)
+        arity = unquote(arity)
+
+        assert function_exported?(module, name, arity)
+
+        assert {:ok, specs} = Code.Typespec.fetch_specs(module)
+        assert List.keymember?(specs, {name, arity}, 0), "no @spec for #{name}/#{arity}"
+      end
     end
 
     test "Handler.parse_name/1 still answers, as subscription_name/1 does" do
