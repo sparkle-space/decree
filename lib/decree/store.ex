@@ -455,7 +455,8 @@ defmodule Decree.Store do
           | {:timeout, timeout()}
   @type options :: [option]
   @type reset_subscription_option ::
-          option
+          {:name, atom}
+          | {:timeout, timeout()}
           | {:while_fenced, (-> term())}
           | {:wait_timeout_ms, non_neg_integer()}
           | {:poll_interval_ms, pos_integer()}
@@ -820,6 +821,7 @@ defmodule Decree.Store do
 
       def reset_subscription(stream_uuid, subscription_name, opts \\ [])
           when is_binary(stream_uuid) and is_binary(subscription_name) and is_list(opts) do
+        :ok = Decree.Store.Storage.SubscriptionReset.validate_keys!(opts)
         config = Config.lookup(name(opts))
 
         Decree.Store.Storage.SubscriptionReset.execute(
@@ -2352,10 +2354,13 @@ defmodule Decree.Store do
   row and takes its lock. This replaces the row without that window, on a database
   connection of its own:
 
-    1. In one transaction it locks the `(stream_uuid, subscription_name)` row, deletes it,
-       inserts a fresh row at position 0, and takes the fresh row's advisory lock. The lock
-       is held by the connection's session, so it outlives the commit: an instance that
-       subscribes from here on finds the fresh row and waits for its lock.
+    1. In one transaction it deletes the `(stream_uuid, subscription_name)` row, inserts a
+       fresh row at position 0, and takes the fresh row's advisory lock. The lock is held by
+       the connection's session, so it outlives the commit: an instance that subscribes from
+       here on finds the fresh row and waits for its lock. The old row is the one the delete
+       removed, so a reset of the same subscription that replaced the row first is waited for
+       in step 2 like any holder. When a concurrent reset or subscriber inserts the row
+       between the delete and the insert, the transaction starts again, up to three times.
     2. When an old row existed, it takes the old row's advisory lock, trying again every
        `:poll_interval_ms` until `:wait_timeout_ms` has passed. Taking the old lock, rather
        than seeing it free, also shuts out an instance that read the old row before the
@@ -2380,8 +2385,9 @@ defmodule Decree.Store do
   connected again on a new session that holds neither, so it then answers
   `{:error, :lock_lost}` without calling `:while_fenced`; the fresh row is kept. A session
   lost while `:while_fenced` runs is not detected. A raise or exit in `:while_fenced`
-  releases both locks, closes the connection and is let through. Any database error is
-  answered as `{:error, reason}`.
+  releases both locks, closes the connection and is let through. A database error is
+  answered as `{:error, reason}`. The connection is linked to the caller, so a connection
+  that cannot connect, or stops, may exit the call instead.
 
   Options:
 
@@ -2398,7 +2404,8 @@ defmodule Decree.Store do
 
     - `:timeout` - the timeout of each query, in milliseconds.
 
-  An invalid option raises an `ArgumentError`.
+  An invalid value, an unknown key (such as a misspelt option) or a `:conn` (the reset
+  always uses its own connection) raises an `ArgumentError` before anything changes.
   """
   @callback reset_subscription(
               stream_uuid :: String.t(),

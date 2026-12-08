@@ -11,8 +11,14 @@ defmodule Decree.Store.Storage.SubscriptionReset do
 
   @default_wait_timeout_ms 30_000
   @default_poll_interval_ms 100
+  @options [:name, :timeout, :while_fenced, :wait_timeout_ms, :poll_interval_ms]
+  # A concurrent reset or subscriber can insert the row between this reset's delete and its
+  # insert; the replacement then starts again, and finds that row to delete and wait for.
+  @replace_attempts 3
 
   def execute(config, stream_uuid, subscription_name, opts) do
+    validate_keys!(opts)
+
     while_fenced = Keyword.get(opts, :while_fenced)
     wait_timeout_ms = Keyword.get(opts, :wait_timeout_ms, @default_wait_timeout_ms)
     poll_interval_ms = Keyword.get(opts, :poll_interval_ms, @default_poll_interval_ms)
@@ -28,7 +34,8 @@ defmodule Decree.Store.Storage.SubscriptionReset do
     {:ok, conn} = Postgrex.start_link(Config.advisory_locks_postgrex_opts(config))
 
     try do
-      with {:ok, {old_id, new_id}} <- replace(conn, stream_uuid, subscription_name, query_opts) do
+      with {:ok, {old_id, new_id}} <-
+             replace(conn, stream_uuid, subscription_name, query_opts, @replace_attempts) do
         try do
           deadline = System.monotonic_time(:millisecond) + wait_timeout_ms
 
@@ -44,6 +51,23 @@ defmodule Decree.Store.Storage.SubscriptionReset do
       end
     after
       close(conn)
+    end
+  end
+
+  # Before anything reads `opts`: an unknown key, a misspelt option, is refused, not ignored.
+  def validate_keys!(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "expected options to be a keyword list, got: " <> inspect(opts)
+    end
+
+    case Keyword.keys(opts) -- @options do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError,
+              "unknown options #{inspect(Enum.uniq(unknown))}, expected any of " <>
+                inspect(@options)
     end
   end
 
@@ -68,44 +92,52 @@ defmodule Decree.Store.Storage.SubscriptionReset do
     :ok
   end
 
-  # One transaction: lock and read the row, delete it, insert the fresh row at 0 and take its
-  # lock. Answers `{:ok, {old_id | nil, new_id}}`, or `{:error, reason}` with nothing changed.
-  defp replace(conn, stream_uuid, subscription_name, query_opts) do
+  # One transaction: delete the row, insert the fresh row at 0 and take its lock. The old id
+  # is the row the delete removed, so a row a concurrent reset inserted is waited for like any
+  # other. Answers `{:ok, {old_id | nil, new_id}}`, or `{:error, reason}` with nothing changed.
+  defp replace(conn, stream_uuid, subscription_name, query_opts, attempts) do
     {schema, opts} = Keyword.pop(query_opts, :schema)
 
-    Postgrex.transaction(
-      conn,
-      fn tx ->
-        old_id =
-          case Postgrex.query(
-                 tx,
-                 Statements.lock_subscription(schema),
-                 [stream_uuid, subscription_name],
-                 opts
-               ) do
-            {:ok, %Postgrex.Result{rows: [[id]]}} -> id
-            {:ok, %Postgrex.Result{rows: []}} -> nil
+    reply =
+      Postgrex.transaction(
+        conn,
+        fn tx ->
+          old_id =
+            case Postgrex.query(
+                   tx,
+                   Statements.delete_subscription_returning(schema),
+                   [stream_uuid, subscription_name],
+                   opts
+                 ) do
+              {:ok, %Postgrex.Result{rows: [[id]]}} -> id
+              {:ok, %Postgrex.Result{rows: []}} -> nil
+              {:error, error} -> Postgrex.rollback(tx, error)
+            end
+
+          with {:ok, %Subscription{subscription_id: new_id}} <-
+                 Subscription.CreateSubscription.execute(
+                   tx,
+                   stream_uuid,
+                   subscription_name,
+                   0,
+                   query_opts
+                 ),
+               :ok <- Lock.try_acquire_exclusive_lock(tx, new_id, query_opts) do
+            {old_id, new_id}
+          else
             {:error, error} -> Postgrex.rollback(tx, error)
           end
+        end,
+        opts
+      )
 
-        with :ok <-
-               Subscription.delete_subscription(tx, stream_uuid, subscription_name, query_opts),
-             {:ok, %Subscription{subscription_id: new_id}} <-
-               Subscription.CreateSubscription.execute(
-                 tx,
-                 stream_uuid,
-                 subscription_name,
-                 0,
-                 query_opts
-               ),
-             :ok <- Lock.try_acquire_exclusive_lock(tx, new_id, query_opts) do
-          {old_id, new_id}
-        else
-          {:error, error} -> Postgrex.rollback(tx, error)
-        end
-      end,
-      opts
-    )
+    case reply do
+      {:error, :subscription_already_exists} when attempts > 1 ->
+        replace(conn, stream_uuid, subscription_name, query_opts, attempts - 1)
+
+      reply ->
+        reply
+    end
   end
 
   defp take_old_lock(_conn, nil, _deadline, _poll_interval_ms, _query_opts), do: :ok
