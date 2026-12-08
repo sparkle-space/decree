@@ -19,13 +19,13 @@ defmodule Decree.Store.Locks do
 
   A session advisory lock belongs to the database session that took it, and is released
   when that session releases it or ends. Pass a connection with a single session, so that
-  `unlock/3` reaches the session that locked, and stop the connection to release every lock
-  it holds:
+  `unlock/3` reaches the session that locked, opened as the store opens its own lock session:
+  on the session-mode endpoint when the store's config names one. Stop the connection to
+  release every lock it holds:
 
       {:ok, conn} =
         MyApp.EventStore.config()
-        |> Decree.Store.Config.default_postgrex_opts()
-        |> Keyword.put(:pool_size, 1)
+        |> Decree.Store.Config.advisory_locks_postgrex_opts()
         |> Postgrex.start_link()
 
       :ok = Decree.Store.Locks.try_lock(conn, :migrations, schema: "public")
