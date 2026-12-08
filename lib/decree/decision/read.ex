@@ -60,7 +60,8 @@ defmodule Decree.Decision.Read do
     ]
   end
 
-  @type parsed :: %{item: keyword() | map(), replay: boolean(), key: {:ok, term()} | :none}
+  # The public shape of a parsed item, which `Decree.Query.parse/2` documents.
+  @type parsed :: Decree.Query.parsed_item()
 
   @doc """
   Checks a decision's items: each a keyword list or a map naming `:types` and at most
@@ -273,7 +274,7 @@ defmodule Decree.Decision.Read do
   def item_types(item), do: item_field(item, :types)
 
   @doc """
-  The tags on an item.
+  The tags on an item, as `Decree.Query.item_tags/1` documents them: that function is this one.
   """
   @spec item_tags(keyword() | map()) :: [String.t()]
   def item_tags(item), do: item_field(item, :tags)
