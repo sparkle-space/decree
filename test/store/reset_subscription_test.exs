@@ -83,10 +83,11 @@ defmodule Decree.Store.ResetSubscriptionTest do
 
         config = store.config()
         # A session of the test's own: it observes and holds advisory locks.
-        {:ok, observer} =
-          Postgrex.start_link(Keyword.put(Config.default_postgrex_opts(config), :pool_size, 1))
-
-        on_exit(fn -> if Process.alive?(observer), do: GenServer.stop(observer) end)
+        observer =
+          start_supervised!(
+            {Postgrex, Keyword.put(Config.default_postgrex_opts(config), :pool_size, 1)},
+            id: :observer
+          )
 
         [store: store, schema: schema, observer: observer, config: config]
       end
@@ -247,12 +248,57 @@ defmodule Decree.Store.ResetSubscriptionTest do
 
         {:ok, %{new_subscription_id: _old_id}} = store.reset_subscription(@all, name)
 
-        {:ok, listener} = Postgrex.Notifications.start_link(Config.default_postgrex_opts(config))
+        listener =
+          start_supervised!({Postgrex.Notifications, Config.default_postgrex_opts(config)},
+            id: :listener
+          )
+
         {:ok, _ref} = Postgrex.Notifications.listen(listener, Lock.released_channel(schema))
 
         {:ok, %{}} = store.reset_subscription(@all, name)
 
         refute_receive {:notification, ^listener, _ref, _channel, _payload}, 300
+
+        # The listener does hear an announcement on the channel.
+        :ok = Lock.notify_released(context.observer, 1, schema: schema)
+        assert_receive {:notification, ^listener, _ref, _channel, "1"}, 1_000
+      end
+
+      test "does not run :while_fenced once its lock session is lost", context do
+        %{store: store, schema: schema, observer: observer} = context
+        name = UUID.uuid4()
+
+        {:ok, %{new_subscription_id: old_id}} = store.reset_subscription(@all, name)
+        :ok = Lock.try_acquire_exclusive_lock(observer, old_id, schema: schema)
+
+        test = self()
+
+        reset =
+          Task.async(fn ->
+            store.reset_subscription(@all, name,
+              wait_timeout_ms: 20_000,
+              poll_interval_ms: 3_000,
+              while_fenced: fn -> send(test, :fenced) end
+            )
+          end)
+
+        # The reset holds the fresh row's lock and waits for the old one.
+        new_id =
+          Wait.until(2_000, fn ->
+            assert {new_id, 0} = row(observer, schema, @all, name)
+            assert new_id != old_id
+            assert is_integer(lock_holder(observer, schema, new_id))
+            new_id
+          end)
+
+        terminate_backend(observer, lock_holder(observer, schema, new_id))
+
+        # Its pool connects again, on a session that holds neither lock.
+        Process.sleep(1_500)
+        :ok = Lock.unlock(observer, old_id, schema: schema)
+
+        assert {:error, _reason} = Task.await(reset, 10_000)
+        refute_received :fenced
       end
 
       test "refuses an invalid option", context do
@@ -266,6 +312,26 @@ defmodule Decree.Store.ResetSubscriptionTest do
             ] do
           assert_raise ArgumentError, fn -> store.reset_subscription(@all, UUID.uuid4(), opts) end
         end
+      end
+    end
+  end
+
+  describe "reset_subscription/3 with :name" do
+    test "uses the named instance's configuration" do
+      start_supervised!({TestEventStore, name: :other_instance, schema: "public"},
+        id: :other_instance
+      )
+
+      name = UUID.uuid4()
+
+      assert {:ok, %{old_subscription_id: nil, new_subscription_id: id}} =
+               TestEventStore.reset_subscription(@all, name, name: :other_instance)
+
+      assert {:ok, %{old_subscription_id: ^id}} =
+               TestEventStore.reset_subscription(@all, name, name: :other_instance)
+
+      assert_raise RuntimeError, fn ->
+        TestEventStore.reset_subscription(@all, name, name: :no_such_instance)
       end
     end
   end
@@ -306,4 +372,34 @@ defmodule Decree.Store.ResetSubscriptionTest do
   end
 
   defp lock_free?(conn, schema, id), do: not locked?(conn, schema, id)
+
+  # The backend that holds `id`'s subscription lock, or nil.
+  defp lock_holder(conn, schema, id) do
+    %Postgrex.Result{rows: rows} =
+      Postgrex.query!(
+        conn,
+        """
+        SELECT pid FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND granted
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND classid = '"#{schema}".subscriptions'::regclass::oid
+          AND objid::bigint = $1::bigint
+          AND objsubid = 2
+        """,
+        [id]
+      )
+
+    case rows do
+      [[pid]] -> pid
+      [] -> nil
+    end
+  end
+
+  defp terminate_backend(conn, backend_pid) when is_integer(backend_pid) do
+    %Postgrex.Result{rows: [[true]]} =
+      Postgrex.query!(conn, "SELECT pg_terminate_backend($1)", [backend_pid])
+
+    :ok
+  end
 end
