@@ -258,7 +258,15 @@ defmodule Decree.Aggregates.Aggregate do
     GenServer.start_link(__MODULE__, state, start_opts)
   end
 
-  @doc false
+  @doc """
+  The name the aggregate process for `aggregate_uuid` registers under in `application`'s
+  process registry.
+
+  Pass it to `Decree.Registration.whereis_name/2` to find the aggregate's process, if one is
+  running on this node's registry. The name is a term to pass on, not to build or match:
+  its shape is not part of the contract.
+  """
+  @spec name(Decree.Application.t(), module(), uuid()) :: term()
   def name(application, aggregate_module, aggregate_uuid)
       when is_atom(application) and is_atom(aggregate_module) and is_binary(aggregate_uuid),
       do: {application, aggregate_module, aggregate_uuid}
@@ -344,25 +352,10 @@ defmodule Decree.Aggregates.Aggregate do
       :exit, {reason, {GenServer, :call, [^name, :aggregate_state, ^timeout]}}
       when reason in [:normal, :noproc] ->
         task =
-          Task.async(fn ->
-            snapshot_options = Decree.Aggregate.snapshot_options(application, aggregate_module)
-
-            %Aggregate{
-              application: application,
-              aggregate_module: aggregate_module,
-              aggregate_uuid: aggregate_uuid,
-              snapshotting: Snapshotting.new(application, aggregate_uuid, snapshot_options)
-            }
-            |> AggregateStateBuilder.populate()
-            |> case do
-              %Aggregate{aggregate_state: aggregate_state} -> {:ok, aggregate_state}
-              {:error, :key_unknown} = error -> error
-              {:error, :unknown_event_type} = error -> error
-            end
-          end)
+          Task.async(fn -> durable_state(application, aggregate_module, aggregate_uuid) end)
 
         case Task.yield(task, timeout) || Task.shutdown(task) do
-          {:ok, {:ok, aggregate_state}} ->
+          {:ok, {:ok, _aggregate_version, aggregate_state}} ->
             aggregate_state
 
           {:ok, {:error, :key_unknown}} ->
@@ -382,10 +375,64 @@ defmodule Decree.Aggregates.Aggregate do
     end
   end
 
-  @doc false
+  @doc """
+  The version of the aggregate process running for `aggregate_uuid`: the number of the last
+  event its state has applied.
+
+  It asks the running process only, and starts none. When no process is running for the
+  aggregate it exits as `GenServer.call/3` does, with `{:noproc, {GenServer, :call, args}}`,
+  and with `{:timeout, ...}` when the process does not answer within `timeout` milliseconds
+  (5 000 by default). Compare it with the stream's version to tell whether a running
+  process has applied every stored event; `durable_state/3` folds the state from the store
+  instead.
+  """
+  @spec aggregate_version(Decree.Application.t(), module(), uuid()) :: non_neg_integer()
+  @spec aggregate_version(Decree.Application.t(), module(), uuid(), timeout()) ::
+          non_neg_integer()
   def aggregate_version(application, aggregate_module, aggregate_uuid, timeout \\ 5_000) do
     name = via_name(application, aggregate_module, aggregate_uuid)
     GenServer.call(name, :aggregate_version, timeout)
+  end
+
+  @doc """
+  Fold the state of the aggregate `aggregate_uuid` from the event store, without its process.
+
+  The fold runs in the caller, as a process that opens the aggregate would: it reads the
+  aggregate's snapshot, at the snapshot options in force for `aggregate_module`
+  (`Decree.Aggregate.snapshot_options/2`), when one exists at that version, and then applies
+  each event after it. It never reads from, or starts, a running aggregate process, and takes
+  no snapshot.
+
+  Answers `{:ok, aggregate_version, aggregate_state}`, where the version is the number of the
+  last event folded: `0`, with the aggregate's empty struct, for a stream with no events.
+  Answers `{:error, :key_unknown}` when a personal value its snapshot or a folded event holds
+  can't be read, and `{:error, :unknown_event_type}` when the stream holds an event of a type
+  this release does not know; it never folds past either. A failure to read the store raises
+  or exits.
+  """
+  @spec durable_state(Decree.Application.t(), module(), uuid()) ::
+          {:ok, non_neg_integer(), state()} | {:error, :key_unknown | :unknown_event_type}
+  def durable_state(application, aggregate_module, aggregate_uuid)
+      when is_atom(aggregate_module) and is_binary(aggregate_uuid) do
+    snapshot_options = Decree.Aggregate.snapshot_options(application, aggregate_module)
+
+    %Aggregate{
+      application: application,
+      aggregate_module: aggregate_module,
+      aggregate_uuid: aggregate_uuid,
+      snapshotting: Snapshotting.new(application, aggregate_uuid, snapshot_options)
+    }
+    |> AggregateStateBuilder.populate()
+    |> case do
+      %Aggregate{aggregate_version: aggregate_version, aggregate_state: aggregate_state} ->
+        {:ok, aggregate_version, aggregate_state}
+
+      {:error, :key_unknown} = error ->
+        error
+
+      {:error, :unknown_event_type} = error ->
+        error
+    end
   end
 
   @doc false

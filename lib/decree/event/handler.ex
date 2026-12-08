@@ -913,6 +913,17 @@ defmodule Decree.Event.Handler do
       supported, including the `:hibernate_after` option which allows the
       process to go into hibernation after a period of inactivity.
 
+      The spec's shape is a contract, for code that reads a handler's spec or
+      finds it among a supervisor's children. `opts` is the `use` options merged
+      with the given ones:
+
+        * at concurrency 1 (the default), a worker that starts this module:
+          `%{start: {__MODULE__, :start_link, [opts]}, type: :worker}`;
+        * at a concurrency above 1, a supervisor:
+          `%{start: {Decree.Event.Handler.Supervisor, :start_link, [opts]},
+          type: :supervisor}`, with `opts[:module]` this module. See
+          `Decree.Event.Handler.Supervisor` for its children.
+
       ### Example
 
           Supervisor.start_link([
@@ -1023,7 +1034,7 @@ defmodule Decree.Event.Handler do
 
     {name, config} = Keyword.pop(config, :name)
 
-    unless name = parse_name(name) do
+    unless name = subscription_name(name) do
       raise ArgumentError, inspect(module) <> " expects :name option"
     end
 
@@ -1069,10 +1080,37 @@ defmodule Decree.Event.Handler do
     {application, name, config}
   end
 
+  @doc """
+  The subscription name for a handler's `:name` option: the name the event store keys the
+  handler's persistent subscription by, and the `handler_name` of its telemetry and of
+  `name/3`.
+
+  A string is the name as it is, any other term is named by `inspect/1` (a module without
+  its `Elixir.` prefix), and `nil` or `""` has none, which a handler refuses to start with.
+
+  ## Examples
+
+      iex> Decree.Event.Handler.subscription_name("MyApp.ExampleHandler")
+      "MyApp.ExampleHandler"
+
+      iex> Decree.Event.Handler.subscription_name(MyApp.ExampleHandler)
+      "MyApp.ExampleHandler"
+
+      iex> Decree.Event.Handler.subscription_name({:example, 1})
+      "{:example, 1}"
+
+      iex> Decree.Event.Handler.subscription_name("")
+      nil
+
+  """
+  @spec subscription_name(term()) :: String.t() | nil
+  def subscription_name(name) when name in [nil, ""], do: nil
+  def subscription_name(name) when is_binary(name), do: name
+  def subscription_name(name), do: inspect(name)
+
   @doc false
-  def parse_name(name) when name in [nil, ""], do: nil
-  def parse_name(name) when is_binary(name), do: name
-  def parse_name(name), do: inspect(name)
+  # The name `subscription_name/1` had before it was public; kept for callers of it.
+  def parse_name(name), do: subscription_name(name)
 
   @doc false
   defmacro __before_compile__(env) do
@@ -1552,7 +1590,19 @@ defmodule Decree.Event.Handler do
     Registration.start_link(application, name, __MODULE__, handler, start_opts)
   end
 
-  @doc false
+  @doc """
+  The name a running handler process registers under in `application`'s process registry.
+
+  `handler_name` is the handler's subscription name (`subscription_name/1` of its `:name`
+  option). A handler started at concurrency 1 registers under `name(application,
+  handler_name)`. At a concurrency above 1 each instance registers under its own `index`,
+  from 0 to the concurrency less one.
+
+  Pass it to `Decree.Registration.whereis_name/2` to find the process. The name is a term to
+  pass on, not to build or match: its shape is not part of the contract.
+  """
+  @spec name(Decree.Application.t(), String.t()) :: term()
+  @spec name(Decree.Application.t(), String.t(), non_neg_integer() | nil) :: term()
   def name(application, handler_name, index \\ nil)
   def name(application, handler_name, nil), do: {application, __MODULE__, handler_name}
   def name(application, handler_name, index), do: {application, __MODULE__, handler_name, index}
