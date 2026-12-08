@@ -56,6 +56,49 @@ defmodule Decree.Store.LocksTest do
     end
   end
 
+  describe "the lock session" do
+    test "Decree.Store.Config.advisory_locks_postgrex_opts/1 is documented, with a spec" do
+      assert {:docs_v1, _anno, _lang, _format, _moduledoc, _meta, docs} =
+               Code.fetch_docs(Config)
+
+      assert {_key, _anno, _signature, %{"en" => text}, _meta} =
+               Enum.find(
+                 docs,
+                 &match?({{:function, :advisory_locks_postgrex_opts, 1}, _, _, _, _}, &1)
+               )
+
+      assert text =~ "Decree.Store.Locks"
+
+      assert {:ok, specs} = Code.Typespec.fetch_specs(Config)
+      assert List.keymember?(specs, {:advisory_locks_postgrex_opts, 1}, 0)
+    end
+
+    test "Decree.Store.Locks opens its session as the store opens its own lock session" do
+      assert {:docs_v1, _anno, _lang, _format, %{"en" => moduledoc}, _meta, _docs} =
+               Code.fetch_docs(Locks)
+
+      assert moduledoc =~ "Decree.Store.Config.advisory_locks_postgrex_opts()"
+      refute moduledoc =~ "default_postgrex_opts"
+    end
+
+    test "is a single session on the session-mode endpoint, when the config names one", %{
+      config: config
+    } do
+      config =
+        Keyword.merge(config,
+          hostname: "transaction-pooler.invalid",
+          port: 6432,
+          session_mode_pool: [hostname: "127.0.0.1", port: 5433]
+        )
+
+      opts = Config.advisory_locks_postgrex_opts(config)
+
+      assert opts[:hostname] == "127.0.0.1"
+      assert opts[:port] == 5433
+      assert opts[:pool_size] == 1
+    end
+  end
+
   for {label, schema} <- [{"the public schema", "public"}, {"a named schema", "example"}] do
     describe "under #{label}" do
       setup %{postgrex_config: postgrex_config} do
