@@ -454,6 +454,11 @@ defmodule Decree.Store do
           | {:conn, Postgrex.conn() | DBConnection.t()}
           | {:timeout, timeout()}
   @type options :: [option]
+  @type reset_subscription_option ::
+          option
+          | {:while_fenced, (-> term())}
+          | {:wait_timeout_ms, non_neg_integer()}
+          | {:poll_interval_ms, pos_integer()}
   @type read_query_option ::
           option
           | {:from, integer()}
@@ -812,6 +817,18 @@ defmodule Decree.Store do
 
       def delete_all_streams_subscription(subscription_name, opts \\ []),
         do: delete_subscription(@all_stream, subscription_name, opts)
+
+      def reset_subscription(stream_uuid, subscription_name, opts \\ [])
+          when is_binary(stream_uuid) and is_binary(subscription_name) and is_list(opts) do
+        config = Config.lookup(name(opts))
+
+        Decree.Store.Storage.SubscriptionReset.execute(
+          config,
+          stream_uuid,
+          subscription_name,
+          Keyword.put(opts, :timeout, timeout(opts, config))
+        )
+      end
 
       @default_local_subscriptions_timeout 1_000
 
@@ -2324,6 +2341,73 @@ defmodule Decree.Store do
   """
   @callback delete_all_streams_subscription(subscription_name :: String.t(), opts :: options) ::
               :ok | {:error, term}
+
+  @doc """
+  Reset a persistent subscription to replay from the stream's origin, fenced by the
+  subscription's advisory lock.
+
+  A subscription delivers only while its instance holds an advisory lock keyed by its row's
+  `subscription_id`. Deleting the row while an instance still holds that lock would leave
+  the holder delivering on a row that no longer exists while another instance creates a new
+  row and takes its lock. This replaces the row without that window, on a database
+  connection of its own:
+
+    1. In one transaction it locks the `(stream_uuid, subscription_name)` row, deletes it,
+       inserts a fresh row at position 0, and takes the fresh row's advisory lock. The lock
+       is held by the connection's session, so it outlives the commit: an instance that
+       subscribes from here on finds the fresh row and waits for its lock.
+    2. When an old row existed, it takes the old row's advisory lock, trying again every
+       `:poll_interval_ms` until `:wait_timeout_ms` has passed. Taking the old lock, rather
+       than seeing it free, also shuts out an instance that read the old row before the
+       delete and would lock its id after.
+    3. Holding both locks, it calls `:while_fenced`, when given.
+    4. It releases both locks and closes the connection, and answers
+       `{:ok, %{old_subscription_id: id | nil, new_subscription_id: id}}`. The next
+       subscriber to the fresh row replays from the origin.
+
+  It does not stop a subscription that holds the old lock, on this instance or another: the
+  holder has to let go, for example by stopping when its row is gone
+  (`c:subscription_locks/2`), or by being stopped. When the old lock is still held once
+  `:wait_timeout_ms` has passed, it releases the fresh lock, closes the connection and
+  answers `{:error, {:subscription_locked, old_subscription_id}}` without calling
+  `:while_fenced`. The fresh row is kept, so the holder and the next subscriber to the fresh
+  row may then both deliver until the holder stops; calling it again waits for the old lock
+  once more. Its releases are not announced to standbys: an instance waiting for the fresh
+  row's lock takes it at its next retry.
+
+  A raise or exit in `:while_fenced` releases both locks, closes the connection and is let
+  through. The call exits when the connection cannot be opened, or is lost, since its locks
+  then no longer hold. Any other database error is answered as `{:error, reason}`.
+
+  Options:
+
+    - `:while_fenced` - a zero-arity function, called while both locks are held, for work
+      that has to happen while no instance delivers the subscription.
+
+    - `:wait_timeout_ms` - how long to wait for the old row's lock, a non-negative integer
+      (default 30 000).
+
+    - `:poll_interval_ms` - how long to wait between attempts on the old row's lock, a
+      positive integer (default 100).
+
+    - `:name` - the event store instance whose configuration supplies the connection.
+
+    - `:timeout` - the timeout of each query, in milliseconds.
+
+  An invalid option raises an `ArgumentError`.
+  """
+  @callback reset_subscription(
+              stream_uuid :: String.t(),
+              subscription_name :: String.t(),
+              opts :: [reset_subscription_option]
+            ) ::
+              {:ok,
+               %{
+                 old_subscription_id: pos_integer() | nil,
+                 new_subscription_id: pos_integer()
+               }}
+              | {:error, {:subscription_locked, pos_integer()}}
+              | {:error, term}
 
   @doc """
   Read a snapshot, if available, for a given source.

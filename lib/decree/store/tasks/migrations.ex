@@ -64,7 +64,14 @@ defmodule Decree.Store.Tasks.Migrations do
     Enum.map(migrations, & &1.state)
   end
 
-  @doc false
+  @doc """
+  The store schema versions this release of decree ships migrations for, oldest first.
+
+  The last is the version `Decree.Store.Tasks.Migrate` brings a store to. Compare it with
+  the newest version in the store's `schema_migrations` table to check that a store is
+  migrated.
+  """
+  @spec available_migrations() :: [String.t()]
   def available_migrations(), do: @available_migrations
 
   defp list_migration(%Migration{version: version, state: :pending}, opts) do
