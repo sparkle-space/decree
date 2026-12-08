@@ -11,7 +11,14 @@ defmodule Decree.Store.QueryTest do
       assert Query.tag_kind(":x") == ""
       assert Query.tag_kind("") == ""
     end
+
+    test "raises an ArgumentError for a tag that is not a string" do
+      assert_raise ArgumentError, fn -> Query.tag_kind(:a) end
+      assert_raise ArgumentError, fn -> Query.tag_kind(nil) end
+    end
   end
+
+  doctest Decree.Store.Query
 
   describe "compile/1" do
     test "gives a tag and type item one probe per type" do

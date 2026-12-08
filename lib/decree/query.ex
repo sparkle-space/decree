@@ -95,8 +95,25 @@ defmodule Decree.Query do
   The keys come in the order `:types`, `:tags`, `:key`, `:replay`, whatever order the steps ran
   in, and only those a step set. Types and tags keep the order and the repeats they were given,
   the probe first.
+
+  ## Reading items
+
+  A caller that folds a decision's state outside its dispatch reads the decision's items as the
+  dispatch's own read does: `parse/2` checks them and takes each item's `key:` and `replay:`
+  off, `item_tags/1` reads an item's tags, and `Decree.Store.Query.tag_kind/1` tells a tag's
+  kind. They are the functions the dispatch itself runs, so the two cannot drift apart.
+
+      iex> {:ok, [%{item: item, replay: false, key: {:ok, :email}}]} =
+      ...>   Decree.Query.parse([[types: ["UserRegistered"], tags: ["user:6f1c"], key: :email]],
+      ...>     keys: true
+      ...>   )
+      iex> item
+      [types: ["UserRegistered"], tags: ["user:6f1c"]]
+      iex> item |> Decree.Query.item_tags() |> Enum.map(&Decree.Store.Query.tag_kind/1)
+      ["user"]
   """
 
+  alias Decree.Decision.Read
   alias Decree.EventStore.TypeProvider
 
   @typedoc """
@@ -104,6 +121,17 @@ defmodule Decree.Query do
   at most once. See `t:Decree.Decision.item/0`.
   """
   @type item :: keyword()
+
+  @typedoc """
+  An item `parse/2` accepted: `item` is the item with its `:key` and `:replay` taken off, as the
+  store reads it, `replay` its `replay:` flag (`false` when it names none) and `key` its
+  `key:`, `{:ok, key}`, or `:none` when it names none.
+  """
+  @type parsed_item :: %{
+          item: keyword() | map(),
+          replay: boolean(),
+          key: {:ok, term()} | :none
+        }
 
   @keys [:types, :tags, :key, :replay]
 
@@ -228,6 +256,85 @@ defmodule Decree.Query do
 
     emit(Map.put(fields, :replay, true))
   end
+
+  @doc """
+  Checks `items` as a dispatch checks its `query/2` and `followup_query/3` answers, with no
+  `key:` allowed: `parse(items, keys: false)`.
+  """
+  @spec parse(term()) :: {:ok, [parsed_item()]} | {:error, :invalid_query}
+  def parse(items), do: parse(items, keys: false)
+
+  @doc """
+  Checks `items` as the dispatch of a `Decree.Decision` or a `Decree.Decision.Rule` checks its
+  `query/2` and `followup_query/3` answers, and answers each item parsed, in order: see
+  `t:parsed_item/0`.
+
+  The only option is `keys:`, `false` by default. Set it as the dispatch does: `true` for a
+  `Decree.Decision.Rule` and for a decision that folds with `c:Decree.Decision.evolve/3`,
+  `false` for one that folds with `c:Decree.Decision.evolve/2`.
+
+  `items` is accepted when it is a non-empty proper list, and each item is a keyword list or a
+  map (not a struct) that:
+
+    * names `:types`, a non-empty list;
+    * names no key but `:types`, `:tags` and `:replay`, and `:key` with `keys: true`;
+    * names `:replay` at most once, a boolean. A `replay: true` item names a `command_kind:` tag
+      and at least one other tag;
+    * names `:key` at most once, any term, `nil` included, and only with `keys: true`.
+
+  Anything else answers `{:error, :invalid_query}`, as the dispatch answers it. An empty list
+  is refused too, as a decision that is not a create refuses `[]` from `query/2`. Where `[]`
+  means nothing to read (a rule's `query/2`, either's `followup_query/3`), the dispatch reads
+  it so before it parses.
+
+  It leaves the rest to the store and to the dispatch: a repeated `:types` or `:tags`, a type
+  or tag that is not a string and a tag over the store's limit are the store's to refuse when
+  it reads, and the dispatch alone checks that a `replay: true` item names one of the command's
+  scope tags, and that a rule's item holds no `replay: true`.
+
+  Raises an `ArgumentError` for an option other than `keys:`, and for a `keys:` that is not a
+  boolean.
+
+      iex> Decree.Query.parse([[types: ["A"], tags: ["a:1"]], %{types: ["B"]}])
+      {:ok,
+       [
+         %{item: [types: ["A"], tags: ["a:1"]], replay: false, key: :none},
+         %{item: %{types: ["B"]}, replay: false, key: :none}
+       ]}
+
+      iex> Decree.Query.parse([[types: ["A"], key: :k]], keys: false)
+      {:error, :invalid_query}
+
+      iex> Decree.Query.parse([[tags: ["a:1"]]])
+      {:error, :invalid_query}
+  """
+  @spec parse(term(), keys: boolean()) :: {:ok, [parsed_item()]} | {:error, :invalid_query}
+  def parse(items, opts) do
+    case Keyword.validate!(opts, keys: false) |> Keyword.fetch!(:keys) do
+      keys? when is_boolean(keys?) ->
+        Read.parse(items, keys: keys?)
+
+      other ->
+        raise ArgumentError, "keys: is a boolean, got: #{inspect(other)}"
+    end
+  end
+
+  @doc """
+  The tags an item names, its `:tags` as written, or `[]` when it names none. Of a keyword list
+  that names `:tags` twice, the first.
+
+  `item` is a keyword list or a map, as written or as `parse/2` answers it in `t:parsed_item/0`'s
+  `item`. The tags are not checked: for an item the store accepts they are a list of strings,
+  and anything else is answered as it is.
+
+      iex> Decree.Query.item_tags(types: ["A"], tags: ["user:6f1c", "tenant:acme"])
+      ["user:6f1c", "tenant:acme"]
+
+      iex> Decree.Query.item_tags(%{types: ["A"]})
+      []
+  """
+  @spec item_tags(keyword() | map()) :: term()
+  defdelegate item_tags(item), to: Read
 
   # The item's keys, each at most once. An item written by hand may be piped in, so it is
   # checked as one the builder made.

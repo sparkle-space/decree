@@ -99,9 +99,29 @@ defmodule Decree.Store.Query do
   defp tag_of_kind?(nil, _kinds), do: false
   defp tag_of_kind?(tag, kinds), do: tag_kind(tag) in kinds
 
-  # `<kind>:<value>`, where the kind has no colon and the value may. A tag with no colon is
-  # its own kind. The same split as `split_part(tag, ':', 1)` in `delete_stream_tags`.
-  @doc false
+  @doc """
+  A tag's kind: the text before its first colon. A tag is `<kind>:<value>`, where the kind has
+  no colon and the value may, and a tag with no colon is its own kind.
+
+  It is the split the store itself makes wherever it reads a tag's kind: a store's `deletable`
+  `tag_kinds`, the tag index's own tags and a stream's tag deletion (the same split as
+  `split_part(tag, ':', 1)` in its SQL).
+
+  Raises an `ArgumentError` for anything but a string.
+
+      iex> Decree.Store.Query.tag_kind("user:6f1c")
+      "user"
+
+      iex> Decree.Store.Query.tag_kind("email:key1:aa")
+      "email"
+
+      iex> Decree.Store.Query.tag_kind("orphan")
+      "orphan"
+
+      iex> Decree.Store.Query.tag_kind(":x")
+      ""
+  """
+  @spec tag_kind(String.t()) :: String.t()
   def tag_kind(tag) do
     case :binary.match(tag, ":") do
       {colon, _length} -> binary_part(tag, 0, colon)

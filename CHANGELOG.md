@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+- **Added: a public API to read a decision's query items as its dispatch does.** A caller that folds a decision's state outside its dispatch needs to parse the decision's query items, read each item's tags and tell a tag's kind, the same way the decision's own read does, and that needed modules and functions whose docs were hidden. `Decree.Query.parse/1,2` checks a decision's or a rule's items, with `keys:` set as the dispatch sets it, and answers each item with its `key:` and `replay:` taken off (`t:Decree.Query.parsed_item/0`), or `{:error, :invalid_query}`. `Decree.Query.item_tags/1` reads an item's tags, and `Decree.Store.Query.tag_kind/1`, now documented, tells a tag's kind. They are the functions the dispatch itself runs, so the two reads cannot drift apart. Nothing that existed changes.
+
 ## 0.7.0 (2026-12-07)
 
 A behaviour callers rely on changes, so the next release is a minor: a typed decode keeps nested map keys as strings. No public function is removed or renamed, and no store schema changes.
