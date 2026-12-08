@@ -9,7 +9,8 @@ defmodule Decree.Store.ResetSubscriptionTest do
   # Also the store's other public entry this file pins: the migration target
   # `Decree.Store.Tasks.Migrations.available_migrations/0`.
 
-  alias Decree.Store.{Config, EventFactory, UUID, Wait}
+  alias Decree.Store.{Config, EventFactory, LockSession, UUID, Wait}
+  alias Decree.Store.Sql.Statements
   alias Decree.Store.Storage.{Initializer, Lock}
   alias Decree.Store.Tasks.Migrations
 
@@ -301,17 +302,77 @@ defmodule Decree.Store.ResetSubscriptionTest do
         refute_received :fenced
       end
 
-      test "refuses an invalid option", context do
-        %{store: store} = context
+      test "waits for a reset that replaced the row while it was blocked on the row", context do
+        %{store: store, schema: schema, observer: observer, config: config} = context
+        name = UUID.uuid4()
+
+        {:ok, %{new_subscription_id: _old_id}} = store.reset_subscription(@all, name)
+
+        # A first reset, held open in its transaction: it has deleted the row, inserted a
+        # fresh one and locked it, on a session that keeps the lock after its commit.
+        first = LockSession.start(Config.default_postgrex_opts(config))
+
+        first_id =
+          LockSession.run(first, fn tx ->
+            Postgrex.query!(tx, Statements.delete_subscription(schema), [@all, name])
+
+            %Postgrex.Result{rows: [[id | _rest]]} =
+              Postgrex.query!(tx, Statements.insert_subscription(schema), [@all, name, 0])
+
+            :ok = Lock.try_acquire_exclusive_lock(tx, id, schema: schema)
+            id
+          end)
+
+        test = self()
+
+        reset =
+          Task.async(fn ->
+            store.reset_subscription(@all, name,
+              wait_timeout_ms: 10_000,
+              poll_interval_ms: 10,
+              while_fenced: fn -> send(test, :fenced) end
+            )
+          end)
+
+        # The second reset is blocked on the row the first deleted.
+        LockSession.wait_until_waiting(observer, first.backend, 1)
+        {:ok, :ok} = LockSession.commit(first)
+
+        # It finds the first's fresh row and waits for its lock, which the first still holds.
+        refute Task.yield(reset, 300)
+        refute_received :fenced
+
+        :ok = Lock.unlock(first.conn, first_id, schema: schema)
+
+        assert {:ok, %{old_subscription_id: ^first_id, new_subscription_id: new_id}} =
+                 Task.await(reset, 5_000)
+
+        assert_received :fenced
+        assert row(observer, schema, @all, name) == {new_id, 0}
+      end
+
+      test "refuses an invalid option before it changes anything", context do
+        %{store: store, schema: schema, observer: observer} = context
+        name = UUID.uuid4()
+
+        {:ok, %{new_subscription_id: id}} = store.reset_subscription(@all, name)
 
         for opts <- [
               [wait_timeout_ms: -1],
               [poll_interval_ms: 0],
               [while_fenced: :not_a_function],
-              [while_fenced: fn _arg -> :ok end]
+              [while_fenced: fn _arg -> :ok end],
+              # An unknown key, such as a misspelt one, is refused rather than ignored.
+              [wait_timout_ms: 0],
+              # The reset runs on a connection of its own, never a caller's.
+              [conn: observer],
+              [:not_a_keyword]
             ] do
-          assert_raise ArgumentError, fn -> store.reset_subscription(@all, UUID.uuid4(), opts) end
+          assert_raise ArgumentError, fn -> store.reset_subscription(@all, name, opts) end
         end
+
+        # The row is the one the first reset left.
+        assert row(observer, schema, @all, name) == {id, 0}
       end
     end
   end
