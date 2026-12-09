@@ -17,6 +17,10 @@ defmodule Decree.Event.BatchTimeoutTest do
     :ok
   end
 
+  # How long past the configured batch timeout a test waits for the timer's message. The timer
+  # fires after the timeout, so a wait that is only slightly longer fails on a loaded host.
+  @flush_margin 5_000
+
   # Test module for validation tests
   defmodule TestModule do
     def init(config), do: {:ok, config}
@@ -146,7 +150,7 @@ defmodule Decree.Event.BatchTimeoutTest do
       assert is_reference(new_state.batch_timer_ref)
 
       # Wait for timeout message, then manually process it
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, new_state.batch_timeout + @flush_margin
       {:noreply, _final_state} = Handler.handle_info(:flush_batch_timeout, new_state)
 
       # Batch should now be processed
@@ -171,7 +175,7 @@ defmodule Decree.Event.BatchTimeoutTest do
       assert length(state2.batch_buffer) == 5
 
       # Wait for timeout message, then manually process it
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state2.batch_timeout + @flush_margin
       {:noreply, _final_state} = Handler.handle_info(:flush_batch_timeout, state2)
 
       # Should flush all 5 events together

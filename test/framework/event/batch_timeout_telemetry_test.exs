@@ -25,6 +25,10 @@ defmodule Decree.Event.BatchTimeoutTelemetryTest do
     :ok
   end
 
+  # How long past the configured batch timeout a test waits for the timer's message. The timer
+  # fires after the timeout, so a wait that is only slightly longer fails on a loaded host.
+  @flush_margin 5_000
+
   defmodule TrackEvent do
     @derive Jason.Encoder
     defstruct [:id]
@@ -71,7 +75,7 @@ defmodule Decree.Event.BatchTimeoutTelemetryTest do
       {:noreply, state1} = Handler.handle_info({:events, recorded_events}, state)
 
       # Wait for timeout and process it
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state1.batch_timeout + @flush_margin
       {:noreply, _state2} = Handler.handle_info(:flush_batch_timeout, state1)
 
       # Wait for telemetry event
@@ -140,7 +144,7 @@ defmodule Decree.Event.BatchTimeoutTelemetryTest do
       recorded2 = EventFactory.map_to_recorded_events(events2, 6)
       {:noreply, state2} = Handler.handle_info({:events, recorded2}, state1)
 
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state2.batch_timeout + @flush_margin
       {:noreply, _state3} = Handler.handle_info(:flush_batch_timeout, state2)
 
       assert_receive {[:decree, :event, :batch, :stop], _ref, _m2, metadata2}, 200
