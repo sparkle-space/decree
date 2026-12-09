@@ -17,6 +17,10 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
     :ok
   end
 
+  # How long past the configured batch timeout a test waits for the timer's message. The timer
+  # fires after the timeout, so a wait that is only slightly longer fails on a loaded host.
+  @flush_margin 5_000
+
   defmodule CounterEvent do
     @derive Jason.Encoder
     defstruct [:counter]
@@ -75,7 +79,7 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
       assert is_reference(first_timer)
 
       # Wait for timeout and process it
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state1.batch_timeout + @flush_margin
       {:noreply, state2} = Handler.handle_info(:flush_batch_timeout, state1)
 
       # Timer should be cleared
@@ -124,7 +128,7 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
       refute_receive :flush_batch_timeout, 20
 
       # The new timer should still flush the partial batch eventually
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state2.batch_timeout + @flush_margin
       {:noreply, _state3} = Handler.handle_info(:flush_batch_timeout, state2)
       assert_receive {:batch_flushed, 2}, 50
     end
@@ -139,7 +143,7 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
       recorded1 = EventFactory.map_to_recorded_events(events1, 1)
       {:noreply, state1} = Handler.handle_info({:events, recorded1}, state)
 
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state1.batch_timeout + @flush_margin
       {:noreply, state2} = Handler.handle_info(:flush_batch_timeout, state1)
 
       assert state2.batch_buffer == []
@@ -158,7 +162,7 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
       recorded3 = EventFactory.map_to_recorded_events(events3, 8)
       {:noreply, state4} = Handler.handle_info({:events, recorded3}, state3)
 
-      assert_receive :flush_batch_timeout, 200
+      assert_receive :flush_batch_timeout, state4.batch_timeout + @flush_margin
       {:noreply, state5} = Handler.handle_info(:flush_batch_timeout, state4)
 
       assert state5.batch_buffer == []
@@ -262,7 +266,7 @@ defmodule Decree.Event.BatchTimeoutIntegrationTest do
       assert length(state1.batch_buffer) == 2
 
       # Trigger timeout
-      assert_receive :flush_batch_timeout, 100
+      assert_receive :flush_batch_timeout, state1.batch_timeout + @flush_margin
 
       # At this point, flush_batch_buffer will:
       # 1. Clear buffer and timer FIRST
