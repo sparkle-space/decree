@@ -66,6 +66,23 @@ defmodule Decree.Aggregates.StaleResidentTest do
     assert %BankAccount{balance: 1_000} = Aggregate.running_state(pid)
     assert Aggregate.aggregate_version(BankApp, BankAccount, account_number) == 1
 
+    # The deposit's execution starts on the stale version. The aggregate retries a refused
+    # append inside that one execution, after folding what it missed.
+    test_pid = self()
+    handler_id = {__MODULE__, account_number}
+
+    :telemetry.attach(
+      handler_id,
+      [:decree, :aggregate, :execute, :start],
+      fn _event, _measurements, metadata, _config ->
+        if metadata.aggregate_uuid == account_number,
+          do: send(test_pid, {:executed, metadata.aggregate_version})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
     assert {:ok, %BankAccount{balance: 1_150}} =
              BankApp.dispatch(
                %DepositMoney{
@@ -76,6 +93,9 @@ defmodule Decree.Aggregates.StaleResidentTest do
                },
                returning: :aggregate_state
              )
+
+    assert_received {:executed, 1}
+    refute_received {:executed, _version}
 
     assert Aggregate.aggregate_version(BankApp, BankAccount, account_number) == 3
 

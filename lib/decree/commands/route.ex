@@ -15,14 +15,16 @@ defmodule Decree.Commands.Route do
     - `:function` - the function called on `:handler`: `:execute` on an aggregate, `:handle`
       on a command handler, `:decide` on a decision, or the route's `function:`.
     - `:rule` - the route's `rule:` (a `Decree.Decision.Rule`), or `nil`.
-    - `:identity` - the command's field that holds the identity, or the function that reads
-      it from the command.
+    - `:identity` - the command's field that holds the identity, or the one-arity function
+      (`identify/2`'s `by:`) that reads it from the command; a dispatch checks what it
+      answers.
     - `:identity_prefix` - the prefix of the stream's name, a string or a function, or `nil`
       for none.
     - `:identity_opaque` - whether the identity is opaque (any non-empty binary) rather than a
       canonical UUID.
-    - `:stream_tag` - the kind of the stream's entity tag (the route's `stream_tag:`), or
-      `nil`.
+    - `:stream_tag` - the route's `stream_tag:`, the kind of the stream's entity tag, or
+      `nil` when the route declares none. The stream's tag then takes its kind from the
+      identity field's name (see `Decree.Commands.Router`, "Stream tag").
   """
 
   @enforce_keys [:command]
@@ -46,7 +48,7 @@ defmodule Decree.Commands.Route do
           handler: module(),
           function: atom(),
           rule: module() | nil,
-          identity: atom() | (struct() -> String.t()) | nil,
+          identity: atom() | (struct() -> term()) | nil,
           identity_prefix: String.t() | (-> String.t()) | nil,
           identity_opaque: boolean(),
           stream_tag: atom() | nil

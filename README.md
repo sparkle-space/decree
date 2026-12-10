@@ -27,7 +27,7 @@ defp deps do
 end
 ```
 
-`~> 0.7.0` takes patch versions only, since a minor version may break (Status). To format the router's `dispatch` and `identify` without parentheses, add `:decree` to `import_deps` in your `.formatter.exs`.
+`~> 0.7.0` takes patch versions only, since a minor version may break (Status). To format the router's `dispatch`, `decide` and `identify` without parentheses, add `:decree` to `import_deps` in your `.formatter.exs`.
 
 ### Compatibility
 
