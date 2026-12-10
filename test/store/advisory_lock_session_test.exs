@@ -70,6 +70,63 @@ defmodule Decree.Store.AdvisoryLockSessionTest do
       assert Enum.sort(delivered) == [{:b, 2}, {:b, 3}, {:b, 4}]
       refute_receive {_node, {:events, _events}}, 1_000
     end
+
+    # A transient subscription (`subscribe/2`) takes no advisory lock, so losing the
+    # instance's lock session must not stop it: only persistent subscriptions park.
+    test "a transient subscription keeps delivering when the instance's lock session ends", %{
+      conn: conn
+    } do
+      stream_uuid = UUID.uuid4()
+
+      # A persistent subscription on the same instance: its lock loss proves the session
+      # ended.
+      subscription_name = UUID.uuid4()
+      subscriber = start_subscriber(:a)
+
+      {:ok, subscription} =
+        TestEventStore.subscribe_to_all_streams(subscription_name, subscriber,
+          name: :lock_node_a,
+          retry_interval: 60_000
+        )
+
+      assert_receive {:a, {:subscribed, ^subscription}}
+
+      :ok = TestEventStore.subscribe(stream_uuid, name: :lock_node_a)
+
+      :ok =
+        TestEventStore.append_to_stream(stream_uuid, 0, EventFactory.create_events(1),
+          name: :lock_node_a
+        )
+
+      assert_receive {:events, [%{stream_uuid: ^stream_uuid, stream_version: 1}]}, 5_000
+      assert_receive {:a, {:events, [%{event_number: 1}]}}, 5_000
+
+      subscription_id = subscription_id(conn, subscription_name)
+      terminate_backend(conn, lock_backend_pid(conn, subscription_id))
+
+      assert_receive {:a, {:subscription_lock_lost, ^subscription}}, 5_000
+
+      :ok =
+        TestEventStore.append_to_stream(stream_uuid, 1, EventFactory.create_events(2),
+          name: :lock_node_a
+        )
+
+      assert_receive {:events, events}, 5_000
+
+      delivered =
+        case events do
+          [_, _] ->
+            events
+
+          [_] ->
+            assert_receive {:events, more}, 5_000
+            events ++ more
+        end
+
+      assert Enum.map(delivered, & &1.stream_version) == [2, 3]
+      # The persistent subscription stays parked: it retries its lock only after a minute.
+      refute_receive {:a, {:events, _events}}, 500
+    end
   end
 
   describe "lock pool dies while the database refuses new connections (#331)" do
