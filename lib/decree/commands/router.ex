@@ -259,7 +259,9 @@ defmodule Decree.Commands.Router do
     quote do
       require Logger
 
-      import unquote(__MODULE__)
+      # `routes/1` is called on a router from outside it, never inside: importing it would
+      # clash with a router's own `routes/1`.
+      import unquote(__MODULE__), except: [routes: 1]
 
       @before_compile unquote(__MODULE__)
       @behaviour Router
@@ -658,10 +660,17 @@ defmodule Decree.Commands.Router do
       end
 
   The routes come in no particular order. Raises an `ArgumentError` when `router` is not a
-  router, a composite router or an application, or is not loaded.
+  router, a composite router or an application, or cannot be loaded.
+
+  `use Decree.Commands.Router` does not import `routes/1`, so a router may define a
+  `routes/1` of its own.
   """
   @spec routes(module()) :: [Decree.Commands.Route.t()]
-  def routes(router) when is_atom(router) do
+  def routes(router) when not is_atom(router) do
+    raise ArgumentError, "expected a router module, got: #{inspect(router)}"
+  end
+
+  def routes(router) do
     unless Code.ensure_loaded?(router) and function_exported?(router, :__registered_commands__, 0) and
              function_exported?(router, :__route__, 1) do
       raise ArgumentError,
