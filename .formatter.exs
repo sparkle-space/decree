@@ -2,6 +2,7 @@
 
 locals_without_parens = [
   # Decree.Commands.Router
+  decide: 2,
   dispatch: 2,
   identify: 2,
   middleware: 1,
