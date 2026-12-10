@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+## 0.7.4 (2026-12-10)
+
 - **Added: `Decree.Commands.Router.routes/1`, a router's route table.** A caller that checks its routing from outside the router had to read undocumented reflection functions: which command goes to which aggregate, decision, rule and handler, under which identity and prefix. `routes/1` takes a router, a `Decree.Commands.CompositeRouter` or a `Decree.Application`, and answers one `Decree.Commands.Route` struct per routed command. Each struct holds the values a dispatch resolves from the route's options, with `identify/2` applied: `command`, `aggregate`, `decision`, `handler`, `function`, `rule`, `identity`, `identity_prefix`, `identity_opaque` and `stream_tag`. Anything else raises an `ArgumentError`. `use Decree.Commands.Router` does not import `routes/1`, so a router's own `routes/1` keeps compiling. Nothing that existed changes.
 
 - **Fixed: the exported formatter config lacked `decide/2`.** A project that imports decree's formatter config (`import_deps: [:decree]`) had `mix format` add parentheses to a router's `decide` routes. `decide: 2` is now in the exported `locals_without_parens`, beside `dispatch: 2`.
