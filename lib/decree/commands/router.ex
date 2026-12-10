@@ -638,6 +638,55 @@ defmodule Decree.Commands.Router do
               timeout_or_opts :: non_neg_integer() | :infinity | Keyword.t()
             ) :: dispatch_resp()
 
+  @doc """
+  The route table of `router`: one `Decree.Commands.Route` for each command it routes.
+
+  `router` is a module that uses `Decree.Commands.Router`, a `Decree.Commands.CompositeRouter`
+  or a `Decree.Application`. A composite router and an application answer the routes of every
+  router they include, each as that router resolves it. Each route holds the values a dispatch
+  resolves from the route's options, with the router's `identify/2` applied: see
+  `Decree.Commands.Route` for the fields. The table is read from the compiled router; nothing
+  is started.
+
+  Use it to check a router's routing from outside it, for instance that every routed command
+  goes to the aggregate or decision a caller expects, under the identity and prefix it
+  expects:
+
+      for %Decree.Commands.Route{command: command, aggregate: aggregate} <-
+            Decree.Commands.Router.routes(MyApp) do
+        {command, aggregate}
+      end
+
+  The routes come in no particular order. Raises an `ArgumentError` when `router` is not a
+  router, a composite router or an application, or is not loaded.
+  """
+  @spec routes(module()) :: [Decree.Commands.Route.t()]
+  def routes(router) when is_atom(router) do
+    unless Code.ensure_loaded?(router) and function_exported?(router, :__registered_commands__, 0) and
+             function_exported?(router, :__route__, 1) do
+      raise ArgumentError,
+            "#{inspect(router)} is not a router: it is not a module that uses " <>
+              "Decree.Commands.Router, Decree.Commands.CompositeRouter or Decree.Application"
+    end
+
+    for command <- router.__registered_commands__() do
+      route = router.__route__(command)
+
+      %Decree.Commands.Route{
+        command: command,
+        aggregate: route[:aggregate],
+        decision: route[:decision],
+        handler: route[:handler],
+        function: route[:function],
+        rule: route[:rule],
+        identity: route[:identity],
+        identity_prefix: route[:identity_prefix],
+        identity_opaque: route[:identity_opaque] == true,
+        stream_tag: route[:stream_tag]
+      }
+    end
+  end
+
   defmacro __before_compile__(_env) do
     quote generated: true do
       @doc false
