@@ -94,9 +94,28 @@ defmodule Decree.Commands.RouterRoutesTest do
              Enum.sort_by(Router.routes(BankRouter), & &1.command)
   end
 
+  test "a router may define and call a routes/1 of its own" do
+    # `use Decree.Commands.Router` imports the router macros; `routes/1` must not be
+    # imported with them, or a local `routes/1` called unqualified no longer compiles.
+    module = Module.concat([__MODULE__, "OwnRoutes#{System.unique_integer([:positive])}"])
+
+    Code.eval_string("""
+    defmodule #{inspect(module)} do
+      use Decree.Commands.Router
+
+      def routes(prefix), do: prefix <> "-routes"
+      def call_routes, do: routes("own")
+    end
+    """)
+
+    assert module.call_routes() == "own-routes"
+  end
+
   test "a module that is not a router is refused" do
     for module <- [BankAccount, Decree.Commands.RouterRoutesTest.NotLoaded] do
       assert_raise ArgumentError, ~r/is not a router/, fn -> Router.routes(module) end
     end
+
+    assert_raise ArgumentError, ~r/expected a router module/, fn -> Router.routes("x") end
   end
 end
