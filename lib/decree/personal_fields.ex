@@ -327,6 +327,29 @@ defmodule Decree.PersonalFields do
   @spec adopted?(module) :: boolean
   def adopted?(module), do: exports?(module, :__personal_fold__)
 
+  @doc """
+  What `module` declares through `Decree.PersonalFields.Aggregate`: `fold`, the events its
+  fold reads decrypted (`@personal_fold`), and `state`, the state a snapshot of it encrypts
+  (`@personal_state`), each as the module lists it, `[]` when it lists none. Answers nil for a
+  module that does not use `Decree.PersonalFields.Aggregate`, or does not load.
+
+  An aggregate, a `Decree.Decision` and a `Decree.Decision.Rule` each adopt it the same way; a
+  decision and a rule have no snapshot, so their `state` is `[]`. It reads the compiled module
+  only, so it answers without the application started.
+
+  ## Examples
+
+      Decree.PersonalFields.declared(MyApp.User)
+      #=> %{fold: [MyApp.OAuthAccountLinked], state: [oauth_links: :provider_uid]}
+
+  """
+  @spec declared(module) ::
+          %{fold: [module], state: [{atom, atom}]} | nil
+  def declared(module) when is_atom(module) do
+    if adopted?(module),
+      do: %{fold: module.__personal_fold__(), state: module.__personal_state__()}
+  end
+
   @doc false
   # What a raise from such a module reports. Its code holds decrypted values, and a raise can
   # carry them in its message or in a stack frame's arguments. Any other module's is its own.
