@@ -333,8 +333,9 @@ defmodule Decree.PersonalFields do
   (`@personal_state`), each as the module lists it, `[]` when it lists none. Answers nil for a
   module that does not use `Decree.PersonalFields.Aggregate`, or does not load.
 
-  An aggregate, a `Decree.Decision` and a `Decree.Decision.Rule` each adopt it the same way; a
-  decision and a rule have no snapshot, so their `state` is `[]`. It reads the compiled module
+  An aggregate, a `Decree.Decision` and a `Decree.Decision.Rule` each adopt it the same way, and
+  `state` is what the module lists in each case. A decision and a rule have no snapshot, so
+  `@personal_state` means nothing there and is normally left out. It reads the compiled module
   only, so it answers without the application started.
 
   ## Examples

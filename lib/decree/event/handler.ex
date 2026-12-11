@@ -1138,7 +1138,7 @@ defmodule Decree.Event.Handler do
   ## Examples
 
       Decree.Event.Handler.handled_types(MyApp.ExampleHandler)
-      #=> {:closed, [MyApp.AccountOpened, MyApp.AccountClosed]}
+      #=> {:closed, [MyApp.AccountClosed, MyApp.AccountOpened]}
 
   """
   @spec handled_types(module()) :: handled_types()
