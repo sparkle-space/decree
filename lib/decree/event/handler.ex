@@ -218,7 +218,7 @@ defmodule Decree.Event.Handler do
 
   `subscribe_to: :handled_types` subscribes the handler to every stream, as `:all` does, but
   its catch-up reads only the events its `handle/2` heads can match: the types
-  `__handled_types__/0` answers (see "Handled types" below), named through
+  `handled_types/1` answers (see "Handled types" below), named through
   `Decree.Query.types/1`, as a `Decree.EventStore.subscribe_to/6` query source
   (sparkle-space/sparklespace#9636):
 
@@ -499,8 +499,9 @@ defmodule Decree.Event.Handler do
 
   ### Handled types
 
-  Every handler also answers `__handled_types__/0`, the event types its heads can match,
-  reduced at compile time from the same clauses (sparkle-space/sparklespace#9636):
+  `handled_types/1` answers the event types a handler's heads can match, reduced at compile
+  time from the same clauses; the generated `__handled_types__/0` holds the answer
+  (sparkle-space/sparklespace#9636):
 
     * `{:closed, modules}`, sorted and each once, when every head names its struct modules
       or is a no-op catch-all. A literal `%Mod{}` or `%{__struct__: Mod}` is its module,
@@ -1116,6 +1117,42 @@ defmodule Decree.Event.Handler do
   # The name `subscription_name/1` had before it was public; kept for callers of it.
   def parse_name(name), do: subscription_name(name)
 
+  @typedoc """
+  The event types a handler's heads can match: `{:closed, modules}` or `{:open, kinds}`. See
+  "Handled types".
+  """
+  @type handled_types ::
+          {:closed, [module()]} | {:open, [:all | {:fields, [atom()]}]}
+
+  @doc """
+  The event types `handler_module` receives, as decree resolves them from its `handle/2` heads
+  at compile time: `{:closed, modules}`, sorted and each once, or `{:open, kinds}` when a head
+  can match an event whose type it does not name. A trailing no-op catch-all names nothing,
+  and decree's own catch-all is not read. "Handled types" gives the rules.
+
+  `subscribe_to: :handled_types` subscribes to the same answer. It reads the compiled module
+  only, so it answers without the handler or its application started. `handler_module` is a
+  module that uses `Decree.Event.Handler`, a `Decree.Projections.Ecto` projector included; any
+  other module, or one that cannot be loaded, raises an `ArgumentError`.
+
+  ## Examples
+
+      Decree.Event.Handler.handled_types(MyApp.ExampleHandler)
+      #=> {:closed, [MyApp.AccountOpened, MyApp.AccountClosed]}
+
+  """
+  @spec handled_types(module()) :: handled_types()
+  def handled_types(handler_module) when is_atom(handler_module) do
+    if Code.ensure_loaded?(handler_module) and
+         function_exported?(handler_module, :__handled_types__, 0) do
+      handler_module.__handled_types__()
+    else
+      raise ArgumentError,
+            "#{inspect(handler_module)} is not an event handler: it does not use " <>
+              "`Decree.Event.Handler`, or it cannot be loaded"
+    end
+  end
+
   @doc false
   defmacro __before_compile__(env) do
     defs = Module.definitions_in(env.module)
@@ -1132,7 +1169,7 @@ defmodule Decree.Event.Handler do
       personal_fields = personal_fields!(env, has_batch)
       handle_heads = handle_heads(env.module)
       reduced_heads = reduced_heads(env.module, has_batch)
-      handled_types = handled_types(reduced_heads)
+      handled_types = reduce_handled_types(reduced_heads)
 
       if Module.get_attribute(env.module, :subscribe_to_option) == :handled_types do
         refuse_open_handled_types!(env, reduced_heads, handled_types)
@@ -1294,7 +1331,7 @@ defmodule Decree.Event.Handler do
   # that do not, each once (sparkle-space/sparklespace#9636). Each head is reduced on its own,
   # and only by the rules in `reduce_head/2`: a head they do not cover is open, never narrowed
   # by guessing.
-  defp handled_types(reduced) do
+  defp reduce_handled_types(reduced) do
     case for({_line, {:open, kind}} <- reduced, uniq: true, do: kind) do
       [] ->
         modules = for {_line, {:closed, modules}} <- reduced, module <- modules, do: module
