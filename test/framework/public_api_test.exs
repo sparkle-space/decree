@@ -9,7 +9,8 @@ defmodule Decree.PublicApiTest do
   #     (`Aggregate.durable_state/3`);
   #   * an aggregate module's own snapshot declaration (`Decree.Aggregate.declared/1`);
   #   * an event handler's subscription name (`Handler.subscription_name/1`), its registered
-  #     name (`Handler.name/2,3`) and the shape of its child spec, including
+  #     name (`Handler.name/2,3`), the event types it handles (`Handler.handled_types/1`) and
+  #     the shape of its child spec, including
   #     `Decree.Event.Handler.Supervisor` at a concurrency above 1.
   use Decree.PostgresCase
 
@@ -64,6 +65,7 @@ defmodule Decree.PublicApiTest do
           {Decree.Aggregate, :declared, 1},
           {Handler, :subscription_name, 1},
           {Handler, :name, 3},
+          {Handler, :handled_types, 1},
           {Handler.Supervisor, :start_link, 1},
           {Handler.Supervisor, :child_spec, 1}
         ] do
