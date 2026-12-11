@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+## 0.7.5 (2026-12-11)
+
 - **Added: `decrypted?` on `Decree.Event.FailureContext`.** An event handler's `error/3` is handed an `{:error, reason}` return as `handle/2` returned it, and such a reason from an event decrypted for the handler can hold a personal value. A handler that writes the reason somewhere could only tell that case apart by repeating decree's own rule for which events it decrypts. `decrypted?` is that decision: `true` when the failed event declares personal fields, a head of the handler's `handle/2` names its struct and the handler is not `personal_fields: :opaque`, on an `{:error, _}` return, a raise and an invalid return alike; `false` for any other event and for a batch. It defaults to `false`, so a failure context built elsewhere is unchanged. Nothing that existed changes.
 
 - **Added: `Decree.Event.Handler.handled_types/1`, the event types a handler receives.** A caller that checks a handler's coverage from outside it (which event types it handles, or whether a head is open to every event) had to read an undocumented generated function, or reduce the handler's heads itself. `handled_types/1` takes a module that uses `Decree.Event.Handler`, a `Decree.Projections.Ecto` projector included, and answers the reduction decree makes at compile time and `subscribe_to: :handled_types` subscribes by: `{:closed, modules}`, sorted and each once, or `{:open, kinds}`. A trailing no-op catch-all names nothing. Any other module raises an `ArgumentError`. Nothing that existed changes.
