@@ -26,7 +26,8 @@ defmodule Decree.PersonalFields.Aggregate do
 
     - `@personal_state_subject` is the state field that holds their subject.
 
-  It generates `__personal_fold__/0`, `__personal_state__/0` and `__personal_state_subject__/0`.
+  It generates `__personal_fold__/0`, `__personal_state__/0` and `__personal_state_subject__/0`;
+  `Decree.PersonalFields.declared/1` is the documented read of the fold and the state.
   An aggregate without it pays one `function_exported?/3` per fold.
 
   A list entry holding its key in both atom and string form records no snapshot.

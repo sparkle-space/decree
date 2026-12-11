@@ -667,4 +667,71 @@ defmodule Decree.PersonalFields.DeliveryTest do
       assert log =~ "shown"
     end
   end
+
+  describe "the failure context `error/3` is handed" do
+    # It says whether decree decrypted the failed event for this handler, so `error/3` can tell
+    # whether the reason may hold a personal value. Read with `Map.get/2`: the field is checked,
+    # not pattern-matched.
+    alias Decree.PersonalFields.Fixtures.{BatchReporting, OpaqueReporting, UndecryptedReporting}
+
+    setup %{stream: stream, subject: subject} do
+      start_supervised!(App)
+
+      [
+        leak: fn mode ->
+          dispatch!(stream, %Leak{user_id: subject, email: email(), mode: mode})
+        end
+      ]
+    end
+
+    defp handed_failure_context(handler) do
+      Process.flag(:trap_exit, true)
+
+      capture_log(fn ->
+        {:ok, pid} = handler.start_link(start_from: :origin)
+
+        assert_receive {:EXIT, ^pid, _reason}
+      end)
+
+      assert_received {:error_handed, _error, _event, failure_context}
+
+      failure_context
+    end
+
+    for mode <- ["error", "clause", "invalid"] do
+      test "is decrypted for a declaring event a head names (#{mode})", %{leak: leak} do
+        leak.(unquote(mode))
+
+        assert Map.get(handed_failure_context(LeakyReporting), :decrypted?) == true
+      end
+    end
+
+    for mode <- ["error", "clause"] do
+      test "is not decrypted for an `:opaque` handler (#{mode})", %{leak: leak} do
+        leak.(unquote(mode))
+
+        assert Map.get(handed_failure_context(OpaqueReporting), :decrypted?) == false
+      end
+    end
+
+    for mode <- ["error", "clause", "invalid"] do
+      test "is not decrypted for an event that declares nothing (#{mode})", %{stream: stream} do
+        dispatch!(stream, %Plain{note: unquote(mode)})
+
+        assert Map.get(handed_failure_context(UndecryptedReporting), :decrypted?) == false
+      end
+    end
+
+    test "is not decrypted for a declaring event that reaches the catch-all", %{leak: leak} do
+      leak.("error")
+
+      assert Map.get(handed_failure_context(UndecryptedReporting), :decrypted?) == false
+    end
+
+    test "is not decrypted for a batch", %{stream: stream} do
+      dispatch!(stream, [%Plain{note: "one"}, %Plain{note: "two"}])
+
+      assert Map.get(handed_failure_context(BatchReporting), :decrypted?) == false
+    end
+  end
 end

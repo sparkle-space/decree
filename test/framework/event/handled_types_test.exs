@@ -204,4 +204,108 @@ defmodule Decree.Event.HandledTypesTest do
                {:open, [:all]}
     end
   end
+
+  # `Decree.Event.Handler.handled_types/1` answers the same for a handler module, as decree
+  # itself resolves it. Called through `apply/3`, so this file compiles whether it exists.
+  describe "Decree.Event.Handler.handled_types/1" do
+    defp public_handled_types(module), do: apply(Decree.Event.Handler, :handled_types, [module])
+
+    defp compiled(name, source) do
+      module = Module.concat([name])
+      {modules, _warnings} = with_io(:stderr, fn -> Code.compile_string(source) end)
+      assert List.keymember?(modules, module, 0)
+
+      module
+    end
+
+    defp handler(body, options \\ ", personal_fields: :opaque") do
+      name = "Decree.Event.HandledTypesTest.P#{System.unique_integer([:positive])}"
+
+      compiled(name, """
+      defmodule #{name} do
+        use Decree.Event.Handler, application: Decree.DefaultApp, name: "#{name}"#{options}
+        alias #{@a}
+        alias #{@b}
+        alias #{@c}
+      #{body}
+      end
+      """)
+    end
+
+    test "answers the types of explicit heads, and of a guarded struct-name variable" do
+      module =
+        handler("""
+        def handle(%A{}, _metadata), do: :ok
+        def handle(%module{} = _event, _metadata) when module in [B, C], do: :ok
+        """)
+
+      assert public_handled_types(module) == {:closed, [Events.A, Events.B, Events.C]}
+      assert public_handled_types(module) == module.__handled_types__()
+    end
+
+    test "drops a trailing no-op catch-all, as decree does" do
+      module =
+        handler(
+          """
+          def handle(%A{}, _metadata), do: :ok
+          def handle(_event, _metadata), do: :ok
+          """,
+          ""
+        )
+
+      assert public_handled_types(module) == {:closed, [Events.A]}
+    end
+
+    test "answers the kinds of open heads, never narrowed" do
+      module =
+        handler("""
+        def handle(%A{}, _metadata), do: :ok
+        def handle(%module{tenant_id: _t}, _metadata) when module not in [B], do: :ok
+        def handle(_event, _metadata), do: {:error, :unexpected}
+        """)
+
+      assert public_handled_types(module) == {:open, [:all, {:fields, [:tenant_id]}]}
+      assert public_handled_types(module) == module.__handled_types__()
+    end
+
+    test "answers a handler with no head of its own as handling nothing" do
+      assert public_handled_types(handler("", "")) == {:closed, []}
+    end
+
+    test "answers a `handle_batch/1` handler as open to every event" do
+      module =
+        handler("def handle_batch(_events), do: :ok", ", batch_size: 2, personal_fields: :opaque")
+
+      assert public_handled_types(module) == {:open, [:all]}
+    end
+
+    test "answers a `Decree.Projections.Ecto` projector's projected types" do
+      name = "Decree.Event.HandledTypesTest.P#{System.unique_integer([:positive])}"
+
+      module =
+        compiled(name, """
+        defmodule #{name} do
+          use Decree.Projections.Ecto,
+            application: Decree.DefaultApp,
+            name: "#{name}",
+            repo: Decree.Projections.Repo
+
+          project %#{@b}{}, fn multi -> multi end
+          project %#{@a}{}, fn multi -> multi end
+        end
+        """)
+
+      assert public_handled_types(module) == {:closed, [Events.A, Events.B]}
+    end
+
+    test "raises an ArgumentError for a module that is not an event handler" do
+      assert_raise ArgumentError, ~r/not an event handler/, fn ->
+        public_handled_types(Events.A)
+      end
+
+      assert_raise ArgumentError, ~r/not an event handler/, fn ->
+        public_handled_types(Decree.Event.HandledTypesTest.NotLoaded)
+      end
+    end
+  end
 end

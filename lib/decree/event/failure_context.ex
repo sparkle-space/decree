@@ -19,6 +19,16 @@ defmodule Decree.Event.FailureContext do
 
     - `:stacktrace` - the stacktrace if the error was an unhandled exception.
 
+    - `:decrypted?` - `true` when decree decrypted the failed event's declared personal
+      fields for this handler before calling it: the event declares personal fields
+      (`Decree.Event.PersonalFields`), a head of the handler's `handle/2` names its struct,
+      and the handler is not `personal_fields: :opaque` (see "Personal fields" in
+      `Decree.Event.Handler`). An `{:error, reason}` return `error/3` is handed can then
+      hold a decrypted value; a raise reaches it redacted. It is the decision decree
+      makes for the event, so it is also `true` when the decrypt itself failed. It is `false` for any other event, and for a batch, which is
+      never decrypted. It says nothing of the handler's state, which can hold a value
+      decrypted from an earlier event.
+
   """
 
   @type t :: %__MODULE__{
@@ -27,7 +37,8 @@ defmodule Decree.Event.FailureContext do
           handler_state: nil | any(),
           context: map(),
           metadata: map(),
-          stacktrace: Exception.stacktrace() | nil
+          stacktrace: Exception.stacktrace() | nil,
+          decrypted?: boolean()
         }
 
   defstruct [
@@ -36,6 +47,7 @@ defmodule Decree.Event.FailureContext do
     :handler_state,
     :context,
     :metadata,
-    :stacktrace
+    :stacktrace,
+    decrypted?: false
   ]
 end
