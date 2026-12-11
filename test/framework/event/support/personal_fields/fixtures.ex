@@ -860,6 +860,76 @@ defmodule Decree.PersonalFields.Fixtures.LeakyReporting do
   end
 end
 
+defmodule Decree.PersonalFields.Fixtures.OpaqueReporting do
+  @moduledoc false
+
+  # `LeakyReporting`'s failures from a handler that reads no personal field.
+
+  use Decree.Event.Handler,
+    application: Decree.PersonalFields.Fixtures.App,
+    name: __MODULE__,
+    personal_fields: :opaque
+
+  alias Decree.Event.FailureContext
+  alias Decree.PersonalFields.Fixtures.Events.Leak
+  alias Decree.PersonalFields.Fixtures.{Keys, LeakyFailures}
+
+  def handle(%Leak{mode: mode, email: email}, _metadata), do: LeakyFailures.fail(mode, email)
+
+  def error(error, event, %FailureContext{} = failure_context) do
+    Keys.notify({:error_handed, error, event, failure_context})
+
+    {:stop, :handed}
+  end
+end
+
+defmodule Decree.PersonalFields.Fixtures.UndecryptedReporting do
+  @moduledoc false
+
+  # Fails on an event that declares nothing, by its note, and on any other event in its
+  # catch-all, which an event that declares personal fields reaches as stored.
+
+  use Decree.Event.Handler,
+    application: Decree.PersonalFields.Fixtures.App,
+    name: __MODULE__
+
+  alias Decree.Event.FailureContext
+  alias Decree.PersonalFields.Fixtures.Events.Plain
+  alias Decree.PersonalFields.Fixtures.{Keys, LeakyFailures}
+
+  def handle(%Plain{note: note}, _metadata), do: LeakyFailures.fail(note, note)
+  def handle(_event, _metadata), do: {:error, :caught}
+
+  def error(error, event, %FailureContext{} = failure_context) do
+    Keys.notify({:error_handed, error, event, failure_context})
+
+    {:stop, :handed}
+  end
+end
+
+defmodule Decree.PersonalFields.Fixtures.BatchReporting do
+  @moduledoc false
+
+  # A batch fails as a whole, and `error/3` is handed no single event.
+
+  use Decree.Event.Handler,
+    application: Decree.PersonalFields.Fixtures.App,
+    name: __MODULE__,
+    batch_size: 2,
+    personal_fields: :opaque
+
+  alias Decree.Event.FailureContext
+  alias Decree.PersonalFields.Fixtures.Keys
+
+  def handle_batch(_events), do: {:error, :batch_failed}
+
+  def error(error, events, %FailureContext{} = failure_context) do
+    Keys.notify({:error_handed, error, events, failure_context})
+
+    {:stop, :handed}
+  end
+end
+
 defmodule Decree.PersonalFields.Fixtures.UniqueViolation do
   @moduledoc false
 
