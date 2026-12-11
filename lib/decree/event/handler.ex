@@ -579,6 +579,10 @@ defmodule Decree.Event.Handler do
   decrypted event's `handle/2` answers `{:ok, state}`, telemetry and `format_status/1` show
   `:redacted`, and every later failure of that handler is treated as carrying the value.
 
+  `c:error/3` can tell whether the event it is handed was decrypted for the handler:
+  `Decree.Event.FailureContext`'s `decrypted?` is that decision, so an `error/3` that writes
+  the reason somewhere can reduce it then, and keep it as it stands otherwise.
+
   The `RecordedEvent` is never rewritten, so a failed event logged, passed to `c:error/3` or
   carried by telemetry holds ciphertext, as does `partition_by/2`'s.
 
@@ -2418,9 +2422,15 @@ defmodule Decree.Event.Handler do
       handler_state: handler_state,
       context: context,
       metadata: metadata,
-      stacktrace: stacktrace
+      stacktrace: stacktrace,
+      decrypted?: decrypted?(maybe_failed_event, state)
     }
   end
+
+  # The decision `handle_event/3` made for the event, read again from the same inputs; a batch
+  # (`nil`) is never decrypted.
+  defp decrypted?(nil, _state), do: false
+  defp decrypted?(%RecordedEvent{} = event, %Handler{} = state), do: decrypts?(event, state)
 
   # Enrich the metadata with additional fields from the recorded event, plus the
   # associated Decree application and the event handler's name.
