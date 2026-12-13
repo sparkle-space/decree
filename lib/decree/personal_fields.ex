@@ -113,7 +113,8 @@ defmodule Decree.PersonalFields do
   lookup per subject for the whole list.
 
   `events` is a list or any other enumerable of recorded events, such as the stream
-  `Decree.EventStore.stream_forward/2` answers; an enumerable is read once, in order.
+  `Decree.EventStore.stream_forward/2` answers; an enumerable is read once, in order. That
+  function can also answer `{:error, reason}`, which is not an enumerable: match it first.
 
   Answers `{:ok, events}`, a list in the order given, or `{:error, :key_unknown}` if any value
   of any event can't be read; there is no partial answer. An empty enumerable answers
