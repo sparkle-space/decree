@@ -531,10 +531,12 @@ defmodule Decree.Decision do
       the size measured: on the host measured, a dispatch reading 10,000 matched events took
       about a quarter of a second with its fold, and one refused at the bound, which reads
       10,001, about the same, inside the router's default dispatch timeout of 5,000 ms; at
-      100,000 a dispatch took seconds and came within reach of that timeout. The read takes
-      no lock, but each retry after a failed condition reads again, so a contended
-      decision's tail grows with its matched events. `test/store/manual/decision_read_bench.exs`
-      measures a store's own figures.
+      100,000 a dispatch took seconds and came within reach of that timeout. The events
+      measured needed no upcasting and carried no personal fields, so a fold that upcasts
+      or decrypts costs more. The read takes no lock, but each retry after a failed
+      condition reads again, so a contended decision's tail grows with its matched events.
+      The repository's `test/store/manual/decision_read_bench.exs`, which the package does
+      not ship, measures a store's own figures.
     - `max_batch_events` counts new events, across every member. `$all` is held for each
       one, about 0.1 ms.
 

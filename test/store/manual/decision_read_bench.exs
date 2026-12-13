@@ -9,6 +9,10 @@
 # `--password-file <path>`, as `decision_append_bench.exs` reads them. The script creates its own
 # database, `decree_bench_<random>`, and drops it at exit unless `--keep` is given.
 #
+# The sizes, small, refuse and broad runs read `pg_stat_statements`, so the server needs it in
+# `shared_preload_libraries`; they reset its statistics with `pg_stat_statements_reset()`, which
+# clears them for every database on the server, so point the bench at a server of its own.
+#
 # The decision under test reads one item, `[types: ["Elixir.Bench.Hist"], tags: ["bent:<id>"]]`,
 # so its matched events are exactly the entity's seeded history. Its fold keeps a count and the
 # last sequence number; `decide/2` appends one `Bench.Noted`, which no item reads, so the history
@@ -46,7 +50,7 @@
 #           and per small decision; the plans go to the server's log, which this run does not read.
 #
 # Options (lists are comma-separated):
-#   --only sizes,small,hot,plans  which runs (default: sizes,small,hot)
+#   --only sizes,small,hot,refuse,broad,contend,plans  which runs (default: sizes,small,hot)
 #   --sizes 1000,10000,100000,1000000
 #   --repeats 5
 #   --body-bytes 250            each event's body, random base64 (one body for every event)
@@ -1266,6 +1270,30 @@ defmodule Bench do
   defp run(config, opts) do
     attach_telemetry()
     app = start_app()
+
+    # Stopped on every exit, so the pool's sessions are gone when `main/1` drops the database:
+    # `DROP DATABASE` refuses while a session is connected.
+    {results, entities, small_entity, broads} =
+      try do
+        measure(config, opts)
+      after
+        stop_app(app)
+      end
+
+    if :plans in opts.runs do
+      IO.puts("\nRUN plans (to the server log)")
+      plans_run(config, opts, entities, small_entity, broads)
+    end
+
+    out =
+      opts.out ||
+        Path.join(System.tmp_dir!(), "decision_read_bench_#{System.os_time(:second)}.json")
+
+    File.write!(out, Jason.encode_to_iodata!(results, pretty: true))
+    IO.puts("\nwrote #{out}")
+  end
+
+  defp measure(config, opts) do
     # Random base64, so the store cannot compress a body past the TOAST threshold (about 2 kB a
     # row) below its size: a repeated character would compress to almost nothing.
     body =
@@ -1281,7 +1309,9 @@ defmodule Bench do
         sizes =
           Enum.uniq(
             opts.sizes ++
-              opts.hot_sizes ++ if(:contend in opts.runs, do: opts.contend_sizes, else: [])
+              opts.hot_sizes ++
+              if(:contend in opts.runs, do: opts.contend_sizes, else: []) ++
+              if(:refuse in opts.runs, do: [opts.refuse_size], else: [])
           )
 
         entities =
@@ -1372,19 +1402,7 @@ defmodule Bench do
         results
       end
 
-    stop_app(app)
-
-    if :plans in opts.runs do
-      IO.puts("\nRUN plans (to the server log)")
-      plans_run(config, opts, entities, small_entity, broads)
-    end
-
-    out =
-      opts.out ||
-        Path.join(System.tmp_dir!(), "decision_read_bench_#{System.os_time(:second)}.json")
-
-    File.write!(out, Jason.encode_to_iodata!(results, pretty: true))
-    IO.puts("\nwrote #{out}")
+    {results, entities, small_entity, broads}
   end
 end
 
