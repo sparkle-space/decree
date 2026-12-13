@@ -100,7 +100,7 @@ defmodule Decree.Aggregate do
   again, and is the duplicate; on another stream of the same kind its condition fails, it reads
   again, and the id is reused. Neither answers a store's atom while attempts remain. A route
   with a rule counts the command item against the rule's `max_items`; a route with none takes a
-  rule's default bounds (16 items, 48 probes, 1,000 matched events, 100 new events per batch).
+  rule's default bounds (16 items, 48 probes, 10,000 matched events, 100 new events per batch).
 
   A host moving an aggregate onto this window from one timed by its own pods' clocks runs both
   through a rolling deploy. A new pod refuses every resend an old pod would when `ms` is at

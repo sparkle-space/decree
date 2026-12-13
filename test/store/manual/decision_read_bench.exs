@@ -1,0 +1,1409 @@
+# decision_read_bench.exs - what does a decision's read cost as the events its items match
+# grow, and where does the cost land: the database, the BEAM, the `$all` lock or retries? A
+# MEASUREMENT, not a test: no assertion gates anything, it prints tables and writes a JSON
+# file. `test_ignore_filters` skips `test/store/manual/`, so it never enters an ExUnit run or CI.
+#
+#     MIX_ENV=test mix run test/store/manual/decision_read_bench.exs -- [options]
+#
+# Connection: `DECREE_PG_HOST`, `DECREE_PG_PORT`, `DECREE_PG_USER` and `DECREE_PG_PASSWORD`, or
+# `--password-file <path>`, as `decision_append_bench.exs` reads them. The script creates its own
+# database, `decree_bench_<random>`, and drops it at exit unless `--keep` is given.
+#
+# The sizes, small, refuse and broad runs read `pg_stat_statements`, so the server needs it in
+# `shared_preload_libraries`; they reset its statistics with `pg_stat_statements_reset()`, which
+# clears them for every database on the server, so point the bench at a server of its own.
+#
+# The decision under test reads one item, `[types: ["Elixir.Bench.Hist"], tags: ["bent:<id>"]]`,
+# so its matched events are exactly the entity's seeded history. Its fold keeps a count and the
+# last sequence number; `decide/2` appends one `Bench.Noted`, which no item reads, so the history
+# stays at its seeded size. `max_events` is raised past the largest size, so the bound never
+# refuses and what is measured is the read.
+#
+# Runs:
+#   sizes - per size N, one entity with N matched events. `--repeats` dispatches each, the first
+#           after a CHECKPOINT. Per dispatch: wall time, the read cycle's `read_time` and
+#           `fold_time` (`[:decree, :decision, :read]`), the store read span
+#           (`[:decree, :event_store, :read_query]`, the store's answer with deserializing and
+#           mapping), the append span (`append_to_streams`, which holds `$all` for the
+#           condition), and the peak rise in VM memory (total, binary, processes) sampled every
+#           millisecond. Then pg_stat_statements' figures for the read statement, and one
+#           dispatch at the router's default timeout of 5,000 ms, whose answer is printed.
+#   small - an entity of `--small-events` events, dispatched through four decisions that
+#           differ only in `max_events` (1,000, 10,000, 100,000, 1,000,000): the read's `count`
+#           is `max_events + 1`, the per-probe `LIMIT`, so this shows whether a larger bound
+#           changes a small read's cost.
+#   hot   - per size N in `--hot-sizes` and rate in `--hot-rates`, a writer appends a matched
+#           event to the entity at that rate while `--hot-dispatches` dispatches run back to
+#           back: attempts, retries, answers and latency. An unrelated writer appends to its own
+#           stream at `--bystander-rate` throughout, and its append latency is reported beside
+#           an idle baseline.
+#   refuse - the entity of `--refuse-size` events dispatched through each smaller bound: what a
+#           refusal with `:decision_query_too_large` costs, which is a read of `max_events + 1`.
+#   broad - per size B in `--broad-sizes`, a group of B events tagged `bgrp:<group>` of which
+#           `--broad-matched` also carry the target's `bent:` tag. One decision leads its item
+#           with the group tag (the index searches B hits, the later tag is checked on each), the
+#           other with the entity tag; both match the same `--broad-matched` events.
+#   contend - per size N in `--contend-sizes` and K in `--contend-k`, K processes each run
+#           `--contend-dispatches` dispatches back to back on one entity of N events, through a
+#           decision whose own event matches its item: answers, attempts and latency.
+#   plans - with `auto_explain` loaded for the bench database's sessions, one dispatch per size
+#           and per small decision; the plans go to the server's log, which this run does not read.
+#
+# Options (lists are comma-separated):
+#   --only sizes,small,hot,refuse,broad,contend,plans  which runs (default: sizes,small,hot)
+#   --sizes 1000,10000,100000,1000000
+#   --repeats 5
+#   --body-bytes 250            each event's body, random base64 (one body for every event)
+#   --batch 1000                events per seeding append
+#   --background 100000         unrelated events seeded first, 100 per stream, each tagged
+#   --small-events 10
+#   --small-repeats 200
+#   --hot-sizes 1000,10000,100000
+#   --hot-rates 1,5,20          matched appends per second on the hot entity
+#   --hot-dispatches 20
+#   --hot-intervals-ms 180000,5000  the hot writer's interval between appends, in place of the
+#                               rates; each writer starts at a random phase within one interval
+#   --contend-sizes 1000,10000,100000
+#   --contend-k 2,4,8           dispatches running at once on one entity, through a decision
+#                               whose own event matches its item
+#   --contend-dispatches 10     dispatches each of the K runs back to back
+#   --bystander-rate 20         the unrelated writer's appends per second
+#   --refuse-size N             the entity the refuse run reads (default: the largest size)
+#   --broad-sizes 10000,100000  events under the broad group tag
+#   --broad-matched 10          of them, the events the item matches
+#   --work-mem 16MB             set on the bench database before any session opens (default: the
+#                               server's)
+#   --password-file <path>
+#   --out <path>                JSON output (default: under the system tmp directory)
+#   --keep                      keep the database
+
+defmodule Bench.Plain do
+  @moduledoc false
+
+  # Identity implementations of the protocols with `@fallback_to_any true` in decree's `lib/`.
+  # `:test` compiles protocols unconsolidated, and a struct reaching a fallback through a
+  # lookup costs far more per call than one with its own implementation (see
+  # `decision_append_bench.exs`), which would inflate every per-event cost here.
+  defmacro __using__(opts) do
+    tags =
+      if opts[:tags] == :entity do
+        quote do
+          def tags(%{entity: entity}, _context), do: {:ok, ["bent:" <> entity]}
+        end
+      else
+        quote do
+          def tags(_event, _context), do: {:ok, []}
+        end
+      end
+
+    quote do
+      defimpl Decree.Event.Tags do
+        unquote(tags)
+      end
+
+      defimpl Decree.Event.Upcaster do
+        def upcast(event, _metadata), do: event
+      end
+
+      defimpl Decree.Serialization.JsonDecoder do
+        def decode(data), do: data
+      end
+
+      defimpl Decree.Event.PersonalFields do
+        def declaration(_event), do: nil
+      end
+    end
+  end
+end
+
+defmodule Bench.Hist do
+  @moduledoc false
+  @derive Jason.Encoder
+  defstruct [:entity, :seq, :body]
+
+  use Bench.Plain
+end
+
+defmodule Bench.Noted do
+  @moduledoc false
+  @derive Jason.Encoder
+  defstruct [:entity]
+
+  use Bench.Plain
+end
+
+# The contend decision's own event: tagged with its entity, so it matches the decision's item and
+# each dispatch's append can fail another's condition.
+defmodule Bench.Step do
+  @moduledoc false
+  @derive Jason.Encoder
+  defstruct [:entity]
+
+  use Bench.Plain, tags: :entity
+end
+
+defmodule Bench.Background do
+  @moduledoc false
+  @derive Jason.Encoder
+  defstruct [:body]
+
+  use Bench.Plain
+end
+
+defmodule Bench.Read do
+  @moduledoc false
+  use Decree.Command
+  defstruct [:command_id, :ent_id, :entity]
+end
+
+defmodule Bench.Folding do
+  @moduledoc false
+
+  defmacro __using__(opts) do
+    quote do
+      use Decree.Decision, unquote(opts)
+
+      @impl Decree.Decision
+      def command_window_ms, do: :timer.minutes(5)
+
+      @impl Decree.Decision
+      def initial_state, do: {0, nil}
+
+      @impl Decree.Decision
+      def evolve({count, _last}, %Bench.Hist{seq: seq}), do: {count + 1, seq}
+      def evolve(state, %Bench.Noted{}), do: state
+
+      @impl Decree.Decision
+      def decide({count, _last}, %{ent_id: id}) when count > 0, do: %Bench.Noted{entity: id}
+      def decide(_state, _command), do: {:error, :empty_fold}
+
+      def item(entity), do: [[types: ["Elixir.Bench.Hist"], tags: ["bent:" <> entity]]]
+    end
+  end
+end
+
+defmodule Bench.ReadDecision do
+  @moduledoc false
+  use Bench.Folding,
+    create: false,
+    max_events: 2_000_000,
+    bound_reason: "the read bench measures reads up to its largest size"
+
+  @impl Decree.Decision
+  def query(%Bench.Read{entity: entity}, _tag_context), do: item(entity)
+end
+
+defmodule Bench.Small1k do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 1_000
+
+  @impl Decree.Decision
+  def query(%{entity: entity}, _tag_context), do: item(entity)
+end
+
+defmodule Bench.Small10k do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 10_000, bound_reason: "bench"
+
+  @impl Decree.Decision
+  def query(%{entity: entity}, _tag_context), do: item(entity)
+end
+
+defmodule Bench.Small100k do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 100_000, bound_reason: "bench"
+
+  @impl Decree.Decision
+  def query(%{entity: entity}, _tag_context), do: item(entity)
+end
+
+defmodule Bench.Small1m do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 1_000_000, bound_reason: "bench"
+
+  @impl Decree.Decision
+  def query(%{entity: entity}, _tag_context), do: item(entity)
+end
+
+defmodule Bench.Contend do
+  @moduledoc false
+  use Decree.Command
+  defstruct [:command_id, :ent_id, :entity]
+end
+
+defmodule Bench.ContendDecision do
+  @moduledoc false
+  use Decree.Decision,
+    create: false,
+    max_events: 2_000_000,
+    bound_reason: "the read bench measures reads up to its largest size"
+
+  @impl Decree.Decision
+  def command_window_ms, do: :timer.minutes(5)
+
+  @impl Decree.Decision
+  def query(%Bench.Contend{entity: entity}, _tag_context),
+    do: [[types: ["Elixir.Bench.Hist", "Elixir.Bench.Step"], tags: ["bent:" <> entity]]]
+
+  @impl Decree.Decision
+  def initial_state, do: 0
+
+  @impl Decree.Decision
+  def evolve(count, %Bench.Hist{}), do: count + 1
+  def evolve(count, %Bench.Step{}), do: count + 1
+
+  @impl Decree.Decision
+  def decide(_count, %Bench.Contend{entity: entity}), do: %Bench.Step{entity: entity}
+end
+
+for name <- [Bench.Broad, Bench.Narrow] do
+  defmodule name do
+    @moduledoc false
+    use Decree.Command
+    defstruct [:command_id, :ent_id, :group, :entity]
+  end
+end
+
+defmodule Bench.BroadLead do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 1_000
+
+  # Leads with the broad group tag: the index searches every `bgrp:` hit of the type, and the
+  # entity tag is checked on each.
+  @impl Decree.Decision
+  def query(%{group: group, entity: entity}, _tag_context),
+    do: [[types: ["Elixir.Bench.Hist"], tags: ["bgrp:" <> group, "bent:" <> entity]]]
+end
+
+defmodule Bench.NarrowLead do
+  @moduledoc false
+  use Bench.Folding, create: false, max_events: 1_000
+
+  # The same tags, the narrow one first.
+  @impl Decree.Decision
+  def query(%{group: group, entity: entity}, _tag_context),
+    do: [[types: ["Elixir.Bench.Hist"], tags: ["bent:" <> entity, "bgrp:" <> group]]]
+end
+
+for name <- [Bench.S1k, Bench.S10k, Bench.S100k, Bench.S1m] do
+  defmodule name do
+    @moduledoc false
+    use Decree.Command
+    defstruct [:command_id, :ent_id, :entity]
+  end
+end
+
+defmodule Bench.Router do
+  @moduledoc false
+  use Decree.Commands.Router
+
+  decide(Bench.Read, to: Bench.ReadDecision, identity: :ent_id, identity_prefix: "bread-")
+  decide(Bench.S1k, to: Bench.Small1k, identity: :ent_id, identity_prefix: "bs1k-")
+  decide(Bench.S10k, to: Bench.Small10k, identity: :ent_id, identity_prefix: "bs10k-")
+  decide(Bench.S100k, to: Bench.Small100k, identity: :ent_id, identity_prefix: "bs100k-")
+  decide(Bench.S1m, to: Bench.Small1m, identity: :ent_id, identity_prefix: "bs1m-")
+  decide(Bench.Broad, to: Bench.BroadLead, identity: :ent_id, identity_prefix: "bbroad-")
+  decide(Bench.Narrow, to: Bench.NarrowLead, identity: :ent_id, identity_prefix: "bnarrow-")
+  decide(Bench.Contend, to: Bench.ContendDecision, identity: :ent_id, identity_prefix: "bcont-")
+end
+
+defmodule Bench.Store do
+  @moduledoc false
+  use Decree.Store, otp_app: :decree
+end
+
+defmodule Bench.App do
+  @moduledoc false
+
+  use Decree.Application,
+    otp_app: :decree,
+    event_store: [
+      event_store: Bench.Store,
+      conditional_appends: [
+        stream_prefixes: [
+          "bread-",
+          "bs1k-",
+          "bs10k-",
+          "bs100k-",
+          "bs1m-",
+          "bbroad-",
+          "bnarrow-",
+          "bcont-"
+        ]
+      ]
+    ],
+    registry: :local
+
+  router Bench.Router
+  router Decree.TagIndexFixtures.Router
+
+  def init(config) do
+    store_opts = :persistent_term.get({Bench, :store_opts})
+    {:ok, Keyword.update!(config, :event_store, &Keyword.merge(&1, store_opts))}
+  end
+end
+
+defmodule Bench do
+  @moduledoc false
+
+  alias Decree.Store.{Config, EventData}
+  alias Decree.Store.Storage.{Database, Initializer}
+  alias Decree.UUID
+
+  @long_timeout 600_000
+
+  @telemetry_events [
+    [:decree, :decision, :read],
+    [:decree, :decision, :retry],
+    [:decree, :decision, :refused],
+    [:decree, :decision, :execute, :stop],
+    [:decree, :event_store, :read_query, :stop],
+    [:decree, :event_store, :append_to_streams, :stop]
+  ]
+
+  # ---------------------------------------------------------------------------------------
+  # Options
+
+  def parse_args(argv) do
+    argv = Enum.drop_while(argv, &(&1 == "--"))
+
+    {opts, rest, invalid} =
+      OptionParser.parse(argv,
+        strict: [
+          only: :string,
+          sizes: :string,
+          repeats: :integer,
+          body_bytes: :integer,
+          batch: :integer,
+          background: :integer,
+          small_events: :integer,
+          small_repeats: :integer,
+          hot_sizes: :string,
+          hot_rates: :string,
+          hot_dispatches: :integer,
+          bystander_rate: :integer,
+          refuse_size: :integer,
+          broad_sizes: :string,
+          broad_matched: :integer,
+          work_mem: :string,
+          hot_intervals_ms: :string,
+          contend_sizes: :string,
+          contend_k: :string,
+          contend_dispatches: :integer,
+          password_file: :string,
+          out: :string,
+          keep: :boolean
+        ]
+      )
+
+    if rest != [] or invalid != [],
+      do: raise(ArgumentError, "unknown arguments: #{inspect(rest ++ invalid)}")
+
+    ints = fn key, default ->
+      case opts[key] do
+        nil -> default
+        value -> value |> String.split(",", trim: true) |> Enum.map(&String.to_integer/1)
+      end
+    end
+
+    runs =
+      case opts[:only] do
+        nil -> [:sizes, :small, :hot]
+        value -> value |> String.split(",", trim: true) |> Enum.map(&String.to_existing_atom/1)
+      end
+
+    sizes = ints.(:sizes, [1_000, 10_000, 100_000, 1_000_000])
+    hot_sizes = ints.(:hot_sizes, [1_000, 10_000, 100_000])
+    contend_sizes = ints.(:contend_sizes, [1_000, 10_000, 100_000])
+
+    %{
+      runs: runs,
+      sizes: sizes,
+      repeats: Keyword.get(opts, :repeats, 5),
+      body_bytes: Keyword.get(opts, :body_bytes, 250),
+      batch: Keyword.get(opts, :batch, 1_000),
+      background: Keyword.get(opts, :background, 100_000),
+      small_events: Keyword.get(opts, :small_events, 10),
+      small_repeats: Keyword.get(opts, :small_repeats, 200),
+      hot_sizes: hot_sizes,
+      hot_rates: ints.(:hot_rates, [1, 5, 20]),
+      hot_dispatches: Keyword.get(opts, :hot_dispatches, 20),
+      bystander_rate: Keyword.get(opts, :bystander_rate, 20),
+      refuse_size: Keyword.get(opts, :refuse_size, Enum.max(sizes)),
+      broad_sizes: ints.(:broad_sizes, [10_000, 100_000]),
+      broad_matched: Keyword.get(opts, :broad_matched, 10),
+      work_mem: opts[:work_mem],
+      hot_intervals_ms: ints.(:hot_intervals_ms, nil),
+      contend_sizes: contend_sizes,
+      contend_k: ints.(:contend_k, [2, 4, 8]),
+      contend_dispatches: Keyword.get(opts, :contend_dispatches, 10),
+      password_file: opts[:password_file],
+      out: opts[:out],
+      keep: Keyword.get(opts, :keep, false)
+    }
+  end
+
+  # ---------------------------------------------------------------------------------------
+  # Connection, database, app
+
+  def pg(opts) do
+    password =
+      case {System.get_env("DECREE_PG_PASSWORD"), opts.password_file} do
+        {nil, nil} -> "postgres"
+        {_env, path} when is_binary(path) -> path |> File.read!() |> String.trim()
+        {env, nil} -> env
+      end
+
+    [
+      username: System.get_env("DECREE_PG_USER", "postgres"),
+      password: password,
+      hostname: System.get_env("DECREE_PG_HOST", "localhost"),
+      port: String.to_integer(System.get_env("DECREE_PG_PORT", "5432"))
+    ]
+  end
+
+  def store_config(pg, database) do
+    true = String.starts_with?(database, "decree_bench_")
+
+    Config.parse(
+      pg ++
+        [
+          database: database,
+          serializer: Decree.Serialization.JsonSerializer,
+          pool_size: 24,
+          queue_target: 5_000,
+          queue_interval: 30_000
+        ]
+    )
+  end
+
+  def create_database!(config) do
+    :ok = Database.create(config)
+
+    try do
+      conn = connect(config)
+
+      try do
+        {:ok, _} = Initializer.run!(conn, config)
+        Postgrex.query!(conn, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements", [])
+      after
+        GenServer.stop(conn)
+      end
+    catch
+      kind, reason ->
+        drop_database(config)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  def drop_database(config) do
+    true = String.starts_with?(config[:database], "decree_bench_")
+
+    case Database.drop(config) do
+      :ok ->
+        IO.puts("\ndropped database #{config[:database]}")
+
+      {:error, reason} ->
+        IO.puts("\ncould not drop database #{config[:database]}: #{inspect(reason)}")
+    end
+  end
+
+  def connect(config) do
+    {:ok, conn} =
+      config
+      |> Config.default_postgrex_opts()
+      |> Keyword.put(:pool_size, 1)
+      |> Postgrex.start_link()
+
+    conn
+  end
+
+  def sql!(config, statement, params \\ []) do
+    conn = connect(config)
+
+    try do
+      Postgrex.query!(conn, statement, params, timeout: @long_timeout)
+    after
+      GenServer.stop(conn)
+    end
+  end
+
+  def start_app do
+    {:ok, pid} = Bench.App.start_link()
+    Process.unlink(pid)
+    pid
+  end
+
+  def stop_app(pid), do: Supervisor.stop(pid, :normal, 60_000)
+
+  # ---------------------------------------------------------------------------------------
+  # Telemetry: each handler appends to the calling process's current sink, named in ETS by
+  # the dispatching process. A decision's read runs in a task, so the sink is keyed globally
+  # per run, and the hot run tags its own.
+
+  def attach_telemetry do
+    :ets.new(:bench_sink, [:named_table, :public, :duplicate_bag, write_concurrency: true])
+    :ets.new(:bench_run, [:named_table, :public, :set])
+    :telemetry.attach_many("decision-read-bench", @telemetry_events, &__MODULE__.handle/4, nil)
+  end
+
+  def handle(event, measurements, metadata, _config) do
+    case :ets.lookup(:bench_run, :current) do
+      [{:current, run}] ->
+        :ets.insert(:bench_sink, {run, event, measurements, metadata_view(metadata)})
+
+      [] ->
+        :ok
+    end
+  end
+
+  # Only what the reports read: never the command or the events.
+  defp metadata_view(metadata) do
+    Map.take(metadata, [:attempts, :attempt, :reason, :bound, :decision, :error, :stream_uuids])
+  end
+
+  def set_run(run), do: :ets.insert(:bench_run, {:current, run})
+
+  def take_run(run) do
+    rows = :ets.lookup(:bench_sink, run)
+    :ets.delete(:bench_sink, run)
+    Enum.map(rows, fn {_run, event, m, meta} -> {event, m, meta} end)
+  end
+
+  def us(native), do: System.convert_time_unit(native, :native, :microsecond)
+
+  # ---------------------------------------------------------------------------------------
+  # Memory: the rise over the pre-dispatch level, sampled every millisecond.
+
+  def with_memory(fun) do
+    :erlang.garbage_collect()
+    base = :erlang.memory()
+    parent = self()
+    sampler = spawn_link(fn -> sample(parent, base, %{total: 0, binary: 0, processes: 0}) end)
+
+    result = fun.()
+
+    send(sampler, :stop)
+
+    peak =
+      receive do
+        {:peak, peak} -> peak
+      end
+
+    {result, peak}
+  end
+
+  defp sample(parent, base, peak) do
+    receive do
+      :stop -> send(parent, {:peak, observe(base, peak)})
+    after
+      1 -> sample(parent, base, observe(base, peak))
+    end
+  end
+
+  defp observe(base, peak) do
+    now = :erlang.memory()
+
+    Map.new(peak, fn {key, value} -> {key, max(value, now[key] - base[key])} end)
+  end
+
+  # ---------------------------------------------------------------------------------------
+  # Seeding
+
+  def seed_background!(0, _body), do: :ok
+
+  def seed_background!(events, body) do
+    streams = div(events, 100)
+
+    1..streams
+    |> Task.async_stream(
+      fn stream ->
+        id = UUID.uuid4()
+        group = "bgroup:" <> Integer.to_string(rem(stream, 100))
+
+        data =
+          for _ <- 1..100 do
+            %EventData{
+              event_id: UUID.uuid4(),
+              event_type: "Elixir.Bench.Background",
+              data: %Bench.Background{body: body},
+              metadata: %{},
+              tags: ["bitem:" <> id, group]
+            }
+          end
+
+        :ok = Bench.Store.append_to_stream("bbg-" <> id, :no_stream, data)
+      end,
+      max_concurrency: 8,
+      timeout: :infinity
+    )
+    |> Stream.run()
+  end
+
+  # `n` matched events on one entity, in appends of `batch`, each tagged `bent:<entity>`.
+  def seed_entity!(entity, n, batch, body) do
+    0..(n - 1)//batch
+    |> Enum.each(fn from ->
+      upto = min(from + batch, n) - 1
+
+      data =
+        for seq <- from..upto do
+          %EventData{
+            event_id: UUID.uuid4(),
+            event_type: "Elixir.Bench.Hist",
+            data: %Bench.Hist{entity: entity, seq: seq, body: body},
+            metadata: %{},
+            tags: ["bent:" <> entity]
+          }
+        end
+
+      :ok = Bench.Store.append_to_stream("bhist-" <> entity, :any_version, data)
+    end)
+  end
+
+  # `scanned` events under one group tag, each on another entity, then `matched` on the target.
+  def seed_broad!(scanned, matched, batch, body) do
+    group = UUID.uuid4()
+    target = UUID.uuid4()
+
+    0..(scanned - 1)//batch
+    |> Enum.each(fn from ->
+      upto = min(from + batch, scanned) - 1
+      other = UUID.uuid4()
+
+      data =
+        for seq <- from..upto do
+          %EventData{
+            event_id: UUID.uuid4(),
+            event_type: "Elixir.Bench.Hist",
+            data: %Bench.Hist{entity: other, seq: seq, body: body},
+            metadata: %{},
+            tags: ["bgrp:" <> group, "bent:" <> other]
+          }
+        end
+
+      :ok = Bench.Store.append_to_stream("bgrp-" <> other, :no_stream, data)
+    end)
+
+    data =
+      for seq <- 0..(matched - 1) do
+        %EventData{
+          event_id: UUID.uuid4(),
+          event_type: "Elixir.Bench.Hist",
+          data: %Bench.Hist{entity: target, seq: seq, body: body},
+          metadata: %{},
+          tags: ["bgrp:" <> group, "bent:" <> target]
+        }
+      end
+
+    :ok = Bench.Store.append_to_stream("bhist-" <> target, :no_stream, data)
+    {group, target}
+  end
+
+  def hist_event(entity, seq) do
+    %EventData{
+      event_id: UUID.uuid4(),
+      event_type: "Elixir.Bench.Hist",
+      data: %Bench.Hist{entity: entity, seq: seq, body: "hot"},
+      metadata: %{},
+      tags: ["bent:" <> entity]
+    }
+  end
+
+  # ---------------------------------------------------------------------------------------
+  # One dispatch, measured
+
+  def dispatch(command, timeout \\ @long_timeout) do
+    Bench.App.dispatch(command, timeout: timeout)
+  end
+
+  def measured_dispatch(run, command, timeout \\ @long_timeout) do
+    set_run(run)
+    started = System.monotonic_time()
+    {answer, peak} = with_memory(fn -> dispatch(command, timeout) end)
+    wall = System.monotonic_time() - started
+    rows = take_run(run)
+
+    read = for {[:decree, :decision, :read], m, _} <- rows, do: m
+
+    store_reads =
+      for {[:decree, :event_store, :read_query, :stop], m, _} <- rows, do: us(m.duration)
+
+    appends =
+      for {[:decree, :event_store, :append_to_streams, :stop], m, _} <- rows, do: us(m.duration)
+
+    retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
+
+    %{
+      answer: label(answer),
+      wall_us: us(wall),
+      matched: read |> List.last() |> then(&(&1 && &1.matched_events)),
+      read_us: read |> Enum.map(&us(&1.read_time)) |> Enum.sum(),
+      fold_us: read |> Enum.map(&us(&1.fold_time)) |> Enum.sum(),
+      store_read_us: Enum.sum(store_reads),
+      append_us: Enum.sum(appends),
+      cycles: length(read),
+      retries: retries,
+      peak_total_mb: mb(peak.total),
+      peak_binary_mb: mb(peak.binary),
+      peak_processes_mb: mb(peak.processes)
+    }
+  end
+
+  defp mb(bytes), do: Float.round(bytes / 1_048_576, 1)
+
+  def label(:ok), do: "ok"
+  def label({:ok, _}), do: "ok"
+  def label({:error, reason}) when is_atom(reason), do: Atom.to_string(reason)
+  def label(other), do: inspect(other, limit: 5, printable_limit: 100)
+
+  # ---------------------------------------------------------------------------------------
+  # pg_stat_statements: the read statement's figures since the last reset.
+
+  def stat_reset(config), do: sql!(config, "SELECT pg_stat_statements_reset()")
+
+  def stat_read(config) do
+    %Postgrex.Result{rows: rows, columns: columns} =
+      sql!(
+        config,
+        """
+        SELECT calls, round(mean_exec_time::numeric, 2), round(max_exec_time::numeric, 2),
+               round(mean_plan_time::numeric, 2), rows / greatest(calls, 1),
+               shared_blks_hit / greatest(calls, 1), shared_blks_read / greatest(calls, 1),
+               temp_blks_written / greatest(calls, 1)
+        FROM pg_stat_statements
+        WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND query LIKE 'WITH head AS MATERIALIZED%'
+        ORDER BY calls DESC
+        """
+      )
+
+    names =
+      ~w(calls mean_exec_ms max_exec_ms mean_plan_ms rows_per_call blks_hit_per_call blks_read_per_call temp_blks_per_call)
+
+    Enum.map(rows, fn row ->
+      Map.new(Enum.zip(names, Enum.map(row, &num/1)))
+    end)
+    |> tap(fn _ -> columns end)
+  end
+
+  defp num(%Decimal{} = d), do: Decimal.to_float(d)
+  defp num(other), do: other
+
+  def checkpoint(config), do: sql!(config, "CHECKPOINT")
+
+  # ---------------------------------------------------------------------------------------
+  # Runs
+
+  def sizes_run(config, opts, entities) do
+    for n <- opts.sizes do
+      entity = Map.fetch!(entities, n)
+      checkpoint(config)
+      stat_reset(config)
+
+      samples =
+        for i <- 1..opts.repeats do
+          command = %Bench.Read{command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity}
+          sample = measured_dispatch({:size, n, i}, command)
+          IO.puts("  size #{n} ##{i}: #{inspect(sample)}")
+          sample
+        end
+
+      statements = stat_read(config)
+
+      default_timeout =
+        measured_dispatch(
+          {:size_default, n},
+          %Bench.Read{command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity},
+          5_000
+        )
+
+      row = %{
+        size: n,
+        samples: samples,
+        statements: statements,
+        at_default_timeout: default_timeout
+      }
+
+      print_size(row)
+      row
+    end
+  end
+
+  def small_run(config, opts, entity) do
+    commands = [
+      {1_000, Bench.S1k},
+      {10_000, Bench.S10k},
+      {100_000, Bench.S100k},
+      {1_000_000, Bench.S1m}
+    ]
+
+    # Warm every route once.
+    for {_bound, module} <- commands do
+      "ok" =
+        label(
+          dispatch(struct(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity))
+        )
+    end
+
+    # Interleaved rounds, so drift on the host lands on every bound alike, then each bound alone
+    # for its statement figures.
+    walls =
+      for _round <- 1..opts.small_repeats, {bound, module} <- commands, reduce: %{} do
+        acc ->
+          command = struct(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity)
+          started = System.monotonic_time()
+          "ok" = label(dispatch(command))
+
+          Map.update(
+            acc,
+            bound,
+            [us(System.monotonic_time() - started)],
+            &[us(System.monotonic_time() - started) | &1]
+          )
+      end
+
+    for {bound, module} <- commands do
+      stat_reset(config)
+
+      for _ <- 1..opts.small_repeats do
+        "ok" =
+          label(
+            dispatch(
+              struct(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity)
+            )
+          )
+      end
+
+      row = %{
+        bound: bound,
+        dispatch: latency(Map.fetch!(walls, bound)),
+        statements: stat_read(config)
+      }
+
+      IO.puts("  small bound #{bound}: #{inspect(row)}")
+      row
+    end
+  end
+
+  def refuse_run(config, opts, entities) do
+    entity = Map.fetch!(entities, opts.refuse_size)
+
+    commands =
+      Enum.filter(
+        [
+          {1_000, Bench.S1k},
+          {10_000, Bench.S10k},
+          {100_000, Bench.S100k},
+          {1_000_000, Bench.S1m}
+        ],
+        fn {bound, _} -> bound < opts.refuse_size end
+      )
+
+    for {bound, module} <- commands do
+      stat_reset(config)
+
+      samples =
+        for i <- 1..opts.repeats do
+          command = struct(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity)
+          sample = measured_dispatch({:refuse, bound, i}, command)
+          IO.puts("  refuse bound #{bound} ##{i}: #{inspect(sample)}")
+          sample
+        end
+
+      row = %{
+        bound: bound,
+        entity_size: opts.refuse_size,
+        summary: summary(samples),
+        statements: stat_read(config)
+      }
+
+      IO.puts("  refuse bound #{bound} over #{opts.refuse_size}: #{inspect(row)}")
+      row
+    end
+  end
+
+  def broad_run(config, opts, broads) do
+    for b <- opts.broad_sizes,
+        {lead, module} <- [{:broad, Bench.Broad}, {:narrow, Bench.Narrow}] do
+      {group, target} = Map.fetch!(broads, b)
+      stat_reset(config)
+
+      samples =
+        for i <- 1..opts.repeats do
+          command =
+            struct(module,
+              command_id: UUID.uuid4(),
+              ent_id: UUID.uuid4(),
+              group: group,
+              entity: target
+            )
+
+          sample = measured_dispatch({:broad, b, lead, i}, command)
+          IO.puts("  broad #{b} #{lead} ##{i}: #{inspect(sample)}")
+          sample
+        end
+
+      row = %{group_size: b, lead: lead, summary: summary(samples), statements: stat_read(config)}
+      IO.puts("  broad group #{b} lead #{lead}: #{inspect(row)}")
+      row
+    end
+  end
+
+  def summary(samples) do
+    %{
+      answers: frequencies(Enum.map(samples, & &1.answer)),
+      matched: samples |> Enum.map(& &1.matched) |> Enum.uniq(),
+      wall: latency(Enum.map(samples, & &1.wall_us)),
+      store_read: latency(Enum.map(samples, & &1.store_read_us)),
+      peak_total_mb_max: samples |> Enum.map(& &1.peak_total_mb) |> Enum.max()
+    }
+  end
+
+  def hot_run(_config, opts, entities) do
+    {:ok, bystander} = Agent.start_link(fn -> [] end)
+    bystander_stream = "bby-" <> UUID.uuid4()
+
+    :ok =
+      Bench.Store.append_to_stream(bystander_stream, :no_stream, [hist_event(UUID.uuid4(), 0)])
+
+    idle = bystander_window(bystander_stream, opts.bystander_rate, 10_000)
+    IO.puts("  bystander idle: #{inspect(idle)}")
+
+    rows =
+      for n <- opts.hot_sizes,
+          interval <- opts.hot_intervals_ms || Enum.map(opts.hot_rates, &div(1_000, &1)) do
+        entity = Map.fetch!(entities, n)
+        stop = :atomics.new(1, [])
+        writer = Task.async(fn -> hot_writer(entity, interval, stop) end)
+        by = Task.async(fn -> bystander(bystander_stream, opts.bystander_rate, stop, []) end)
+
+        samples =
+          for i <- 1..opts.hot_dispatches do
+            command = %Bench.Read{command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity}
+            measured_dispatch({:hot, n, interval, i}, command)
+          end
+
+        :atomics.put(stop, 1, 1)
+        written = Task.await(writer, :infinity)
+        by_lat = Task.await(by, :infinity)
+
+        row = %{
+          size: n,
+          interval_ms: interval,
+          hot_appends: written,
+          answers: frequencies(Enum.map(samples, & &1.answer)),
+          cycles: frequencies(Enum.map(samples, & &1.cycles)),
+          retries: samples |> Enum.flat_map(& &1.retries) |> frequencies(),
+          wall: latency(Enum.map(samples, & &1.wall_us)),
+          append_per_cycle:
+            latency(
+              for(s <- samples, s.cycles > 0, s.append_us > 0, do: div(s.append_us, s.cycles))
+            ),
+          bystander: latency(by_lat)
+        }
+
+        IO.puts("  hot size #{n} interval #{interval} ms: #{inspect(row)}")
+        row
+      end
+
+    Agent.stop(bystander)
+    %{bystander_idle: idle, rows: rows}
+  end
+
+  # Starts at a random phase within one interval, so a slow cadence does not land its first append
+  # on the first dispatch, then appends once per interval until stopped.
+  defp hot_writer(entity, interval, stop) do
+    sleep_unless_stopped(:rand.uniform(interval), stop)
+    hot_writer(entity, interval, stop, 0)
+  end
+
+  defp hot_writer(entity, interval, stop, written) do
+    if :atomics.get(stop, 1) == 1 do
+      written
+    else
+      :ok =
+        Bench.Store.append_to_stream("bhot-" <> entity, :any_version, [hist_event(entity, -1)])
+
+      sleep_unless_stopped(interval, stop)
+      hot_writer(entity, interval, stop, written + 1)
+    end
+  end
+
+  # Sleeps in slices, so a long interval does not hold the run past its stop.
+  defp sleep_unless_stopped(ms, stop) when ms <= 0, do: :atomics.get(stop, 1)
+
+  defp sleep_unless_stopped(ms, stop) do
+    if :atomics.get(stop, 1) == 1 do
+      :stopped
+    else
+      Process.sleep(min(ms, 100))
+      sleep_unless_stopped(ms - 100, stop)
+    end
+  end
+
+  defp bystander(stream, rate, stop, acc) do
+    if :atomics.get(stop, 1) == 1 do
+      acc
+    else
+      started = System.monotonic_time()
+      :ok = Bench.Store.append_to_stream(stream, :any_version, [hist_event(UUID.uuid4(), 0)])
+      took = us(System.monotonic_time() - started)
+      Process.sleep(div(1_000, rate))
+      bystander(stream, rate, stop, [took | acc])
+    end
+  end
+
+  defp bystander_window(stream, rate, ms) do
+    stop = :atomics.new(1, [])
+    task = Task.async(fn -> bystander(stream, rate, stop, []) end)
+    Process.sleep(ms)
+    :atomics.put(stop, 1, 1)
+    latency(Task.await(task, :infinity))
+  end
+
+  def contend_run(opts, entities) do
+    for n <- opts.contend_sizes, k <- opts.contend_k do
+      entity = Map.fetch!(entities, n)
+      run = {:contend, n, k}
+      set_run(run)
+      started = System.monotonic_time()
+
+      results =
+        1..k
+        |> Enum.map(fn _ ->
+          Task.async(fn ->
+            for _ <- 1..opts.contend_dispatches do
+              command = %Bench.Contend{
+                command_id: UUID.uuid4(),
+                ent_id: UUID.uuid4(),
+                entity: entity
+              }
+
+              t0 = System.monotonic_time()
+              answer = label(dispatch(command))
+              {answer, us(System.monotonic_time() - t0)}
+            end
+          end)
+        end)
+        |> Enum.flat_map(&Task.await(&1, :infinity))
+
+      elapsed = us(System.monotonic_time() - started)
+      rows = take_run(run)
+      reads = for {[:decree, :decision, :read], m, _} <- rows, do: m
+      retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
+      oks = Enum.count(results, fn {answer, _} -> answer == "ok" end)
+
+      row = %{
+        size: n,
+        k: k,
+        dispatches: length(results),
+        answers: frequencies(Enum.map(results, &elem(&1, 0))),
+        reads: length(reads),
+        retries: frequencies(retries),
+        wall: latency(Enum.map(results, &elem(&1, 1))),
+        elapsed_ms: div(elapsed, 1_000),
+        ok_per_s: Float.round(oks * 1_000_000 / max(elapsed, 1), 2)
+      }
+
+      IO.puts("  contend size #{n} k #{k}: #{inspect(row)}")
+      row
+    end
+  end
+
+  def plans_run(config, opts, entities, small_entity, broads) do
+    db = config[:database]
+    sql!(config, ~s(ALTER DATABASE "#{db}" SET session_preload_libraries = 'auto_explain'))
+    sql!(config, ~s(ALTER DATABASE "#{db}" SET auto_explain.log_min_duration = 0))
+    sql!(config, ~s(ALTER DATABASE "#{db}" SET auto_explain.log_analyze = on))
+    sql!(config, ~s(ALTER DATABASE "#{db}" SET auto_explain.log_buffers = on))
+    sql!(config, ~s(ALTER DATABASE "#{db}" SET auto_explain.log_timing = on))
+
+    app = start_app()
+
+    try do
+      for n <- opts.sizes do
+        IO.puts("  plan: size #{n}")
+
+        dispatch(%Bench.Read{
+          command_id: UUID.uuid4(),
+          ent_id: UUID.uuid4(),
+          entity: Map.fetch!(entities, n)
+        })
+      end
+
+      for module <- [Bench.S1k, Bench.S10k, Bench.S100k, Bench.S1m] do
+        IO.puts("  plan: small #{inspect(module)}")
+
+        dispatch(
+          struct(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: small_entity)
+        )
+      end
+
+      for {b, {group, target}} <- broads, module <- [Bench.Broad, Bench.Narrow] do
+        IO.puts("  plan: #{inspect(module)} over a group of #{b}")
+
+        dispatch(
+          struct(module,
+            command_id: UUID.uuid4(),
+            ent_id: UUID.uuid4(),
+            group: group,
+            entity: target
+          )
+        )
+      end
+    after
+      stop_app(app)
+      sql!(config, ~s(ALTER DATABASE "#{db}" RESET ALL))
+    end
+  end
+
+  # ---------------------------------------------------------------------------------------
+  # Reports
+
+  def latency([]), do: %{}
+
+  def latency(micros) do
+    sorted = Enum.sort(micros)
+    n = length(sorted)
+    at = fn p -> Enum.at(sorted, min(n - 1, round(p * (n - 1)))) end
+
+    %{
+      n: n,
+      p50_ms: ms(at.(0.5)),
+      p95_ms: ms(at.(0.95)),
+      p99_ms: ms(at.(0.99)),
+      max_ms: ms(List.last(sorted))
+    }
+  end
+
+  defp ms(micros), do: Float.round(micros / 1_000, 2)
+
+  defp frequencies(values),
+    do: values |> Enum.frequencies() |> Map.new(fn {k, v} -> {inspect(k), v} end)
+
+  def print_size(%{size: n, samples: samples, statements: statements, at_default_timeout: d}) do
+    med = fn key ->
+      samples |> Enum.map(&Map.fetch!(&1, key)) |> Enum.sort() |> Enum.at(div(length(samples), 2))
+    end
+
+    IO.puts("""
+    SIZE #{n}: median of #{length(samples)} (first after CHECKPOINT: wall #{ms(hd(samples).wall_us)} ms)
+      wall #{ms(med.(:wall_us))} ms | read_time #{ms(med.(:read_us))} ms | store read span #{ms(med.(:store_read_us))} ms | fold_time #{ms(med.(:fold_us))} ms | append span #{ms(med.(:append_us))} ms
+      peak VM rise: total #{med.(:peak_total_mb)} MB, binary #{med.(:peak_binary_mb)} MB, processes #{med.(:peak_processes_mb)} MB
+      statement: #{inspect(statements)}
+      at the 5,000 ms default timeout: #{d.answer} in #{ms(d.wall_us)} ms
+    """)
+  end
+
+  defp git_head do
+    case System.cmd("git", ["rev-parse", "--short=12", "HEAD"], stderr_to_stdout: true) do
+      {sha, 0} -> String.trim(sha)
+      _ -> "unknown"
+    end
+  end
+
+  def settings(config) do
+    %Postgrex.Result{rows: rows} =
+      sql!(
+        config,
+        "SELECT name, setting, coalesce(unit, '') FROM pg_settings WHERE name IN " <>
+          "('shared_buffers','work_mem','effective_cache_size','random_page_cost','server_version','max_connections') ORDER BY 1"
+      )
+
+    Map.new(rows, fn [name, setting, unit] -> {name, setting <> unit} end)
+  end
+
+  # ---------------------------------------------------------------------------------------
+  # Main
+
+  # `:test` compiles protocols unconsolidated, and an unconsolidated dispatch (every `Enum` call
+  # on a list or map included) costs far more than a consolidated one, which a release has. So
+  # every protocol on the code path is consolidated here, at runtime, with the bench's own
+  # structs' implementations added, and loaded in place of the unconsolidated module.
+  def consolidate_protocols!(structs) do
+    paths = :code.get_path()
+
+    protocols = Protocol.extract_protocols(paths)
+
+    for protocol <- protocols do
+      impls = Protocol.extract_impls(protocol, paths)
+      extra = for s <- structs, Code.ensure_loaded?(Module.concat(protocol, s)), do: s
+      {:ok, binary} = Protocol.consolidate(protocol, Enum.uniq(impls ++ extra))
+      :code.purge(protocol)
+      {:module, ^protocol} = :code.load_binary(protocol, ~c"consolidated", binary)
+    end
+
+    IO.puts("consolidated #{length(protocols)} protocols at runtime")
+  end
+
+  def main(argv) do
+    opts = parse_args(argv)
+    consolidate_protocols!([Bench.Hist, Bench.Noted, Bench.Background, Bench.Step])
+
+    database =
+      "decree_bench_" <> (8 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower))
+
+    config = store_config(pg(opts), database)
+    :persistent_term.put({Bench, :store_opts}, config)
+
+    IO.puts(
+      "decree #{git_head()}, OTP #{System.otp_release()}, Elixir #{System.version()}, database #{database}"
+    )
+
+    create_database!(config)
+
+    if opts.work_mem do
+      true = Regex.match?(~r/^\d+(kB|MB|GB)$/, opts.work_mem)
+      sql!(config, ~s(ALTER DATABASE "#{database}" SET work_mem = '#{opts.work_mem}'))
+    end
+
+    IO.puts("server: #{inspect(settings(config))}")
+
+    try do
+      run(config, opts)
+    after
+      unless opts.keep, do: drop_database(config)
+    end
+  end
+
+  defp run(config, opts) do
+    attach_telemetry()
+    app = start_app()
+
+    # Stopped on every exit, so the pool's sessions are gone when `main/1` drops the database:
+    # `DROP DATABASE` refuses while a session is connected.
+    {results, entities, small_entity, broads} =
+      try do
+        measure(config, opts)
+      after
+        stop_app(app)
+      end
+
+    if :plans in opts.runs do
+      IO.puts("\nRUN plans (to the server log)")
+      plans_run(config, opts, entities, small_entity, broads)
+    end
+
+    out =
+      opts.out ||
+        Path.join(System.tmp_dir!(), "decision_read_bench_#{System.os_time(:second)}.json")
+
+    File.write!(out, Jason.encode_to_iodata!(results, pretty: true))
+    IO.puts("\nwrote #{out}")
+  end
+
+  defp measure(config, opts) do
+    # Random base64, so the store cannot compress a body past the TOAST threshold (about 2 kB a
+    # row) below its size: a repeated character would compress to almost nothing.
+    body =
+      opts.body_bytes
+      |> :crypto.strong_rand_bytes()
+      |> Base.encode64()
+      |> binary_part(0, opts.body_bytes)
+
+    {seed_us, {entities, small_entity}} =
+      :timer.tc(fn ->
+        seed_background!(opts.background, body)
+
+        sizes =
+          Enum.uniq(
+            opts.sizes ++
+              opts.hot_sizes ++
+              if(:contend in opts.runs, do: opts.contend_sizes, else: []) ++
+              if(:refuse in opts.runs, do: [opts.refuse_size], else: [])
+          )
+
+        entities =
+          Map.new(sizes, fn n ->
+            entity = UUID.uuid4()
+            seed_entity!(entity, n, opts.batch, body)
+            {n, entity}
+          end)
+
+        small = UUID.uuid4()
+        seed_entity!(small, opts.small_events, opts.batch, body)
+
+        broads =
+          if :broad in opts.runs,
+            do:
+              Map.new(
+                opts.broad_sizes,
+                &{&1, seed_broad!(&1, opts.broad_matched, opts.batch, body)}
+              ),
+            else: %{}
+
+        {entities, {small, broads}}
+      end)
+
+    {small_entity, broads} = small_entity
+
+    IO.puts("seeded in #{div(seed_us, 1_000_000)} s")
+    :ok = Decree.TagIndexFixtures.enable!(Bench.App, [{"command", nil}, {"entity", nil}])
+    sql!(config, "VACUUM ANALYZE")
+    checkpoint(config)
+
+    %Postgrex.Result{rows: [[db_size]]} =
+      sql!(config, "SELECT pg_size_pretty(pg_database_size(current_database()))")
+
+    IO.puts("database size after seeding: #{db_size}")
+
+    results = %{
+      settings: settings(config),
+      database_size: db_size,
+      opts: Map.drop(opts, [:password_file])
+    }
+
+    results =
+      if :sizes in opts.runs do
+        IO.puts("\nRUN sizes")
+        Map.put(results, :sizes, sizes_run(config, opts, entities))
+      else
+        results
+      end
+
+    results =
+      if :small in opts.runs do
+        IO.puts("\nRUN small")
+        Map.put(results, :small, small_run(config, opts, small_entity))
+      else
+        results
+      end
+
+    results =
+      if :refuse in opts.runs do
+        IO.puts("\nRUN refuse")
+        Map.put(results, :refuse, refuse_run(config, opts, entities))
+      else
+        results
+      end
+
+    results =
+      if :broad in opts.runs do
+        IO.puts("\nRUN broad")
+        Map.put(results, :broad, broad_run(config, opts, broads))
+      else
+        results
+      end
+
+    results =
+      if :contend in opts.runs do
+        IO.puts("\nRUN contend")
+        Map.put(results, :contend, contend_run(opts, entities))
+      else
+        results
+      end
+
+    results =
+      if :hot in opts.runs do
+        IO.puts("\nRUN hot")
+        Map.put(results, :hot, hot_run(config, opts, entities))
+      else
+        results
+      end
+
+    {results, entities, small_entity, broads}
+  end
+end
+
+Bench.main(System.argv())
