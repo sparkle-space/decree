@@ -111,6 +111,134 @@ defmodule Decree.PersonalFields.ReadTest do
     end
   end
 
+  describe "decrypt_recorded_events/2" do
+    test "decrypts each event as decrypt_recorded_event/2 does, in the order given", context do
+      %{stream: stream, subject: subject} = context
+
+      dispatch!(stream, [
+        %Registered{user_id: subject, email: email("first"), note: "one"},
+        %Plain{note: "two"},
+        %Scored{user_id: subject, score: %{"points" => 3}},
+        %Registered{user_id: subject, email: email("last"), note: "four"}
+      ])
+
+      dispatch!(stream, %Registered{user_id: subject, email: email()},
+        metadata: %{"email" => email(), "password_hash" => "hash"}
+      )
+
+      recorded = read(stream)
+      expected = Enum.map(recorded, fn event -> event |> decrypt() |> elem(1) end)
+
+      assert {:ok, decrypted} = PersonalFields.decrypt_recorded_events(App, recorded)
+      assert decrypted == expected
+
+      assert [
+               %RecordedEvent{data: %Registered{email: "first@secret.example"}},
+               %RecordedEvent{data: %Plain{note: "two"}},
+               %RecordedEvent{data: %Scored{score: %{"points" => 3}}},
+               %RecordedEvent{data: %Registered{email: "last@secret.example"}},
+               %RecordedEvent{data: %Registered{email: "alice@secret.example"}, metadata: meta}
+             ] = decrypted
+
+      assert %{"email" => "alice@secret.example", "password_hash" => "hash"} = meta
+    end
+
+    test "an empty list is an empty list" do
+      assert PersonalFields.decrypt_recorded_events(App, []) == {:ok, []}
+    end
+
+    test "one lookup per subject for the whole list", %{stream: stream, subject: subject} do
+      events =
+        for n <- 1..20, do: %Registered{user_id: subject, email: email(), note: "#{n}"}
+
+      dispatch!(stream, events, metadata: %{"email" => email(), "password_hash" => "hash"})
+
+      recorded = read(stream)
+      before = Keys.lookups(subject)
+
+      assert {:ok, decrypted} = PersonalFields.decrypt_recorded_events(App, recorded)
+      assert length(decrypted) == 20
+      assert Keys.lookups(subject) == before + 1
+    end
+
+    test "two subjects, interleaved, are each looked up once", context do
+      %{stream: stream, subject: subject} = context
+      member = Keys.mint(UUID.uuid4())
+
+      events =
+        for n <- 1..6 do
+          if rem(n, 2) == 0,
+            do: %Registered{user_id: member, email: email("member")},
+            else: %TwoSubjects{
+              owner_id: subject,
+              member_id: member,
+              owner_email: email("owner"),
+              member_email: email("member")
+            }
+        end
+
+      dispatch!(stream, events)
+
+      recorded = read(stream)
+      before = {Keys.lookups(subject), Keys.lookups(member)}
+
+      assert {:ok, decrypted} = PersonalFields.decrypt_recorded_events(App, recorded)
+
+      assert {Keys.lookups(subject), Keys.lookups(member)} ==
+               {elem(before, 0) + 1, elem(before, 1) + 1}
+
+      assert Enum.all?(decrypted, fn
+               %RecordedEvent{data: %TwoSubjects{owner_email: "owner@secret.example"}} -> true
+               %RecordedEvent{data: %Registered{email: "member@secret.example"}} -> true
+               _other -> false
+             end)
+    end
+
+    test "events that declare nothing take no lookup", %{stream: stream, subject: subject} do
+      dispatch!(stream, for(n <- 1..5, do: %Plain{user_id: subject, note: "#{n}"}))
+
+      recorded = read(stream)
+      before = Keys.lookups(subject)
+
+      assert PersonalFields.decrypt_recorded_events(App, recorded) == {:ok, recorded}
+      assert Keys.lookups(subject) == before
+    end
+
+    test "any unknown fails the whole list", %{stream: stream, subject: subject} do
+      other = Keys.mint(UUID.uuid4())
+
+      dispatch!(stream, [
+        %Registered{user_id: subject, email: email()},
+        %Registered{user_id: other, email: email("other")},
+        %Registered{user_id: subject, email: email()}
+      ])
+
+      Keys.set(other, :unknown)
+
+      assert PersonalFields.decrypt_recorded_events(App, read(stream)) == {:error, :key_unknown}
+    end
+
+    test "an erased subject is absent in every event, from one lookup", context do
+      %{stream: stream, subject: subject} = context
+
+      dispatch!(stream, for(_n <- 1..3, do: %Registered{user_id: subject, email: email()}),
+        metadata: %{"email" => email(), "password_hash" => "hash", "who" => "alice"}
+      )
+
+      recorded = read(stream)
+      Keys.set(subject, :erased)
+      before = Keys.lookups(subject)
+
+      assert {:ok, decrypted} = PersonalFields.decrypt_recorded_events(App, recorded)
+      assert Keys.lookups(subject) == before + 1
+
+      for event <- decrypted do
+        assert %RecordedEvent{data: %Registered{email: nil}, metadata: metadata} = event
+        assert metadata == %{"who" => "alice"}
+      end
+    end
+  end
+
   describe "a bare value" do
     setup %{} do
       id = attach_telemetry([[:decree, :personal_field, :plaintext_read]])
