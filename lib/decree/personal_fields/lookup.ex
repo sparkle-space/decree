@@ -3,8 +3,8 @@ defmodule Decree.PersonalFields.Lookup do
 
   # The only caller of `c:Decree.PersonalFields.KeySource.lookup/1`.
   #
-  # `answers` is a local map a caller threads through one append, one fold or one delivered
-  # event, so a subject is looked up once in it. It holds keys, so it never goes in a struct,
+  # `answers` is a local map a caller threads through one append, one fold, one delivered
+  # event or one list of decrypted events, so a subject is looked up once in it. It holds keys, so it never goes in a struct,
   # in process state or in the process dictionary, and it ends with the caller.
 
   require Logger

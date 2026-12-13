@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+- **Added: `Decree.PersonalFields.decrypt_recorded_events/2`, which decrypts a list of recorded events with one key lookup per subject.** A reader that needed plaintext for several events called `decrypt_recorded_event/2` once per event, and each call looked every subject up again, so the key source was asked once per event rather than once per subject. `decrypt_recorded_events/2` takes a list of `Decree.EventStore.RecordedEvent` structs and answers `{:ok, events}`, each decrypted as `decrypt_recorded_event/2` decrypts it and in the order given, or `{:error, :key_unknown}` when any value of any event can't be read, with no partial answer. Each subject is looked up once for the whole list, as a fold looks it up, so a subject's answer holds for every event in it. Nothing that existed changes.
+
 ## 0.8.0 (2026-12-13)
 
 - **Changed: `max_events` defaults to 10,000, for decisions and rules.** It was 1,000, and raising a bound past its default needs a `bound_reason:`, so a decision whose query matches more than 1,000 events needed one, though such a read stays well inside the router's default dispatch timeout. A dispatch matching 1,001 to 10,000 events, which was refused with `:decision_query_too_large`, now runs; 10,001 or more is still refused, and `max_events` past 10,000 still needs a reason. A module that declares `max_events` keeps what it declares, so to keep refusing past 1,000, declare `max_events: 1_000`. A `bound_reason:` given for a value between 1,001 and 10,000 is now unneeded and still accepted. The other bounds do not change, and neither does the store schema.
