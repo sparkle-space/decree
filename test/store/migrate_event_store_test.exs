@@ -258,27 +258,27 @@ defmodule Decree.Store.MigrateEventStoreTest do
   end
 
   describe "version bookkeeping" do
-    test "the store knows migration 1.12.0" do
-      assert "1.11.0" in Migrations.available_migrations()
-      assert List.last(Migrations.available_migrations()) == "1.12.0"
+    test "the store knows migration 1.13.0" do
+      assert "1.12.0" in Migrations.available_migrations()
+      assert List.last(Migrations.available_migrations()) == "1.13.0"
     end
 
-    test "a new event store records 1.12.0 and has nothing pending", %{config: config} do
+    test "a new event store records 1.13.0 and has nothing pending", %{config: config} do
       create_new_database(config)
 
-      assert schema_versions(config) == [[1, 12, 0]]
+      assert schema_versions(config) == [[1, 13, 0]]
 
       assert capture_io(fn -> migrate_eventstore(config, quiet: false, is_mix: false) end) =~
                "already migrated"
 
-      assert schema_versions(config) == [[1, 12, 0]]
+      assert schema_versions(config) == [[1, 13, 0]]
     end
 
-    test "the migration records 1.11.0 and then 1.12.0", %{config: config} do
+    test "the migration records 1.11.0, 1.12.0 and then 1.13.0", %{config: config} do
       StorageInitializer.restore_dump!(config, "test/store/fixture/eventstore.dump")
       migrate_eventstore(config, quiet: true, is_mix: false)
 
-      assert Enum.take(schema_versions(config), -2) == [[1, 11, 0], [1, 12, 0]]
+      assert Enum.take(schema_versions(config), -3) == [[1, 11, 0], [1, 12, 0], [1, 13, 0]]
 
       assert capture_io(fn -> migrate_eventstore(config, quiet: false, is_mix: false) end) =~
                "already migrated"
@@ -310,7 +310,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       migrate_eventstore(config, quiet: true, is_mix: false)
 
       assert snapshot_tables(config) == ["versioned_snapshots"]
-      assert List.last(schema_versions(config)) == [1, 12, 0]
+      assert List.last(schema_versions(config)) == [1, 13, 0]
     end
 
     test "is dropped from a named store only, and another schema's table stays",
@@ -330,7 +330,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       migrate_eventstore(config, quiet: true, is_mix: false)
 
       assert snapshot_tables(config) == ["versioned_snapshots"]
-      assert List.last(schema_versions(config)) == [1, 12, 0]
+      assert List.last(schema_versions(config)) == [1, 13, 0]
       assert legacy_row_count(config, "public") == 1
     end
   end
@@ -369,7 +369,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
                query_subscription_read(conn)
 
       assert type_rows(conn) == [[position, "typed"]]
-      assert List.last(schema_versions(config)) == [1, 12, 0]
+      assert List.last(schema_versions(config)) == [1, 13, 0]
 
       # Run again over rows it wrote, and over a row the append wrote: it adds nothing.
       at_1_11_0(conn)
@@ -384,8 +384,55 @@ defmodule Decree.Store.MigrateEventStoreTest do
 
       migrate_eventstore(config, quiet: true, is_mix: false)
 
-      assert List.last(schema_versions(config)) == [1, 12, 0]
+      assert List.last(schema_versions(config)) == [1, 13, 0]
       assert type_rows(conn) == [[position, "typed"], [position + 1, "typed"]]
+    end
+  end
+
+  # Store migration 1.13.0 creates the deletion counter, which every hard delete, tag
+  # deletion and reset of this release raises. It only creates a table and its row, so a pod
+  # of the previous release lives with it, and it can run again without losing a count.
+  describe "store migration 1.13.0" do
+    setup %{config: config} do
+      StorageInitializer.restore_dump!(config, "test/store/fixture/eventstore.dump")
+      migrate_eventstore(config, quiet: true, is_mix: false)
+
+      {:ok, conn} = config |> Config.default_postgrex_opts() |> Postgrex.start_link()
+
+      [conn: conn]
+    end
+
+    test "creates the counter's one row at 0", %{conn: conn} do
+      assert counter_rows(conn) == [[true, 0]]
+    end
+
+    test "run again, it keeps the counted value and its one row", %{config: config, conn: conn} do
+      Postgrex.query!(conn, "UPDATE public.deletion_counter SET value = 5", [])
+
+      Postgrex.query!(
+        conn,
+        "DELETE FROM public.schema_migrations WHERE (major_version, minor_version, patch_version) > (1, 12, 0)",
+        []
+      )
+
+      migrate_eventstore(config, quiet: true, is_mix: false)
+
+      assert counter_rows(conn) == [[true, 5]]
+      assert List.last(schema_versions(config)) == [1, 13, 0]
+    end
+
+    test "holds one row only", %{conn: conn} do
+      assert {:error, %Postgrex.Error{postgres: %{code: :check_violation}}} =
+               Postgrex.query(
+                 conn,
+                 "INSERT INTO public.deletion_counter (id, value) VALUES (false, 0)",
+                 []
+               )
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :unique_violation}}} =
+               Postgrex.query(conn, "INSERT INTO public.deletion_counter (value) VALUES (0)", [])
+
+      assert counter_rows(conn) == [[true, 0]]
     end
   end
 
@@ -793,6 +840,7 @@ defmodule Decree.Store.MigrateEventStoreTest do
       "1\t9\t0\tNOW" -> true
       "1\t10\t0\tNOW" -> true
       "1\t11\t0\tNOW" -> true
+      "1\t12\t0\tNOW" -> true
       _line -> false
     end)
     |> reject_superseded_append_functions()
@@ -1133,6 +1181,13 @@ defmodule Decree.Store.MigrateEventStoreTest do
   end
 
   # Puts a migrated store back at 1.11.0: forgets every later migration's record.
+  defp counter_rows(conn) do
+    %Postgrex.Result{rows: rows} =
+      Postgrex.query!(conn, "SELECT id, value FROM public.deletion_counter", [])
+
+    rows
+  end
+
   defp at_1_11_0(conn) do
     Postgrex.query!(
       conn,
