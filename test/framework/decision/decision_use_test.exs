@@ -124,8 +124,12 @@ defmodule Decree.Decision.UseTest do
 
   describe "bounds" do
     test "default to what was measured" do
-      assert %{max_items: 16, max_probes: 48, max_events: 1_000, max_batch_events: 100} =
+      assert %{max_items: 16, max_probes: 48, max_events: 10_000, max_batch_events: 100} =
                ClaimDecision.__decision__()
+    end
+
+    test "take `max_events` up to 10,000 with no reason" do
+      assert %{max_events: 1_001} = compile(", max_events: 1_001").__decision__()
     end
 
     test "may be lowered with no reason" do
@@ -146,7 +150,7 @@ defmodule Decree.Decision.UseTest do
       for {bound, value} <- [
             max_items: 17,
             max_probes: 49,
-            max_events: 1_001,
+            max_events: 10_001,
             max_batch_events: 101
           ] do
         assert_raise ArgumentError, ~r/`#{bound}` past its default/, fn ->
@@ -166,7 +170,7 @@ defmodule Decree.Decision.UseTest do
     end
 
     test "a value at its default needs no reason" do
-      assert compile(", max_items: 16, max_probes: 48, max_events: 1000, max_batch_events: 100")
+      assert compile(", max_items: 16, max_probes: 48, max_events: 10000, max_batch_events: 100")
     end
 
     test "refuse an unknown option" do

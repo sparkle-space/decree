@@ -25,7 +25,7 @@ defmodule Decree.Decision.RuleUseTest do
 
   describe "bounds" do
     test "are a decision's, by default and lowered" do
-      assert %{max_items: 16, max_probes: 48, max_events: 1_000, max_batch_events: 100} =
+      assert %{max_items: 16, max_probes: 48, max_events: 10_000, max_batch_events: 100} =
                ScriptedRule.__rule__()
 
       assert %{max_events: 12, max_batch_events: 2} = TightRule.__rule__()
@@ -35,7 +35,7 @@ defmodule Decree.Decision.RuleUseTest do
       for {bound, value} <- [
             max_items: 17,
             max_probes: 49,
-            max_events: 1_001,
+            max_events: 10_001,
             max_batch_events: 101
           ] do
         assert_raise ArgumentError, ~r/`#{bound}` past its default/, fn ->
