@@ -112,17 +112,20 @@ defmodule Decree.PersonalFields do
   Decrypts a list of recorded events, each as `decrypt_recorded_event/2` does, with one key
   lookup per subject for the whole list.
 
-  Answers `{:ok, events}`, in the order given, or `{:error, :key_unknown}` if any value of any
-  event can't be read; there is no partial answer. `[]` answers `{:ok, []}`, and an event that
-  declares nothing comes back as it is and takes no lookup.
+  `events` is a list or any other enumerable of recorded events, such as the stream
+  `Decree.EventStore.stream_forward/2` answers; an enumerable is read once, in order.
+
+  Answers `{:ok, events}`, a list in the order given, or `{:error, :key_unknown}` if any value
+  of any event can't be read; there is no partial answer. An empty enumerable answers
+  `{:ok, []}`, and an event that declares nothing comes back as it is and takes no lookup.
 
   A subject's answer is looked up once, when the first of its values is read, and holds for
   every later event in the list. So a subject erased while the list is decrypted reads either
   erased in all of its events or in none of them, as in a fold.
   """
-  @spec decrypt_recorded_events(Application.t(), [RecordedEvent.t()]) ::
+  @spec decrypt_recorded_events(Application.t(), Enumerable.t(RecordedEvent.t())) ::
           {:ok, [RecordedEvent.t()]} | {:error, :key_unknown}
-  def decrypt_recorded_events(application, events) when is_list(events) do
+  def decrypt_recorded_events(application, events) do
     events
     |> Enum.reduce_while({[], %{}}, fn %RecordedEvent{} = event, {decrypted, answers} ->
       case decrypt_recorded(application, event, answers) do
