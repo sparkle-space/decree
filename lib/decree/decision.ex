@@ -507,7 +507,7 @@ defmodule Decree.Decision do
         create: false,
         max_items: 16,
         max_probes: 48,
-        max_events: 1_000,
+        max_events: 10_000,
         max_batch_events: 100,
         bound_reason: "..."
 
@@ -527,7 +527,14 @@ defmodule Decree.Decision do
     - `max_events` counts matched events, both reads together, an event in both counted
       once, command matches included, because a read returning `count` events cannot be told
       from one that was cut. A fact only the index item matched is a position, not an event,
-      so it is not counted, and the read answers every one (see "Index facts").
+      so it is not counted, and the read answers every one (see "Index facts"). 10,000 is
+      the size measured: on the host measured, a dispatch reading 10,000 matched events took
+      about a quarter of a second with its fold, and one refused at the bound, which reads
+      10,001, about the same, inside the router's default dispatch timeout of 5,000 ms; at
+      100,000 a dispatch took seconds and came within reach of that timeout. The read takes
+      no lock, but each retry after a failed condition reads again, so a contended
+      decision's tail grows with its matched events. `test/store/manual/decision_read_bench.exs`
+      measures a store's own figures.
     - `max_batch_events` counts new events, across every member. `$all` is held for each
       one, about 0.1 ms.
 
@@ -656,7 +663,7 @@ defmodule Decree.Decision do
                       scope_tags: 1,
                       index_families: 0
 
-  @bounds [max_items: 16, max_probes: 48, max_events: 1_000, max_batch_events: 100]
+  @bounds [max_items: 16, max_probes: 48, max_events: 10_000, max_batch_events: 100]
   @options [:bound_reason, :create, :activation | Keyword.keys(@bounds)]
 
   # The kinds a step of its own reads, whatever a decision lists: a framework kind is never a
