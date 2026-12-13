@@ -143,6 +143,23 @@ defmodule Decree.PersonalFields.ReadTest do
       assert %{"email" => "alice@secret.example", "password_hash" => "hash"} = meta
     end
 
+    test "takes a stream read as it is, and answers a list", %{stream: stream, subject: subject} do
+      dispatch!(stream, for(n <- 1..3, do: %Registered{user_id: subject, email: email("#{n}")}))
+
+      before = Keys.lookups(subject)
+
+      assert {:ok, decrypted} =
+               PersonalFields.decrypt_recorded_events(App, EventStore.stream_forward(App, stream))
+
+      assert Enum.map(decrypted, & &1.data.email) == [
+               "1@secret.example",
+               "2@secret.example",
+               "3@secret.example"
+             ]
+
+      assert Keys.lookups(subject) == before + 1
+    end
+
     test "an empty list is an empty list" do
       assert PersonalFields.decrypt_recorded_events(App, []) == {:ok, []}
     end
