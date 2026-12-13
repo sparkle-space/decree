@@ -28,7 +28,8 @@ defmodule Decree.Store.Tasks.Migrations do
     "1.9.0",
     "1.10.0",
     "1.11.0",
-    "1.12.0"
+    "1.12.0",
+    "1.13.0"
   ]
 
   @dialyzer {:no_return, exec: 2, handle_response: 1}

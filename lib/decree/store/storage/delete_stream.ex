@@ -83,6 +83,10 @@ defmodule Decree.Store.Storage.DeleteStream do
   # before the DELETE goes on, and this statement resets it; a checkpoint that comes after the
   # DELETE waits for this transaction, finds no stream and writes nothing. A store with no
   # subscription row for the stream updates nothing.
+  #
+  # Sixth, the deletion counter goes up by one (`bump_deletion_counter/3`). It is last, so its
+  # row is held only from here to the commit, after every lock above; a hard delete takes no
+  # `$all`, so nothing waits on the counter while holding the append lock.
   def hard_delete(conn, stream_id, opts) do
     {schema, opts} = Keyword.pop(opts, :schema)
     {expected_version, opts} = Keyword.pop(opts, :expected_version, :any_version)
@@ -99,7 +103,8 @@ defmodule Decree.Store.Storage.DeleteStream do
              Statements.reset_stream_subscriptions(schema),
              [stream_uuid],
              opts
-           ) do
+           ),
+         :ok <- bump_deletion_counter(conn, schema, opts) do
       Logger.debug("Hard deleted stream #{inspect(stream_id)}")
 
       :ok
@@ -142,6 +147,11 @@ defmodule Decree.Store.Storage.DeleteStream do
   # conditional append either saw these rows before this began, or starts after the commit and
   # cannot see them. It is a lock and never an UPDATE, because `event_notification` fires on
   # UPDATE and would broadcast a phantom `$all` notification.
+  #
+  # The deletion counter goes up between the two locks, even when no row is deleted. Taken
+  # after `$all`, a tag deletion waiting for another delete's counter row would hold the append
+  # lock and stall every append behind it; taken before, it waits holding the subject's row
+  # alone, and no append takes the counter.
   def delete_tags(conn, stream_id, tag_kinds, opts) do
     {schema, opts} = Keyword.pop(opts, :schema)
 
@@ -149,6 +159,7 @@ defmodule Decree.Store.Storage.DeleteStream do
     delete = Statements.delete_stream_tags(schema)
 
     with {:ok, %Postgrex.Result{num_rows: 1}} <- Postgrex.query(conn, lock, [stream_id], opts),
+         :ok <- bump_deletion_counter(conn, schema, opts),
          {:ok, %Postgrex.Result{num_rows: 1}} <-
            Postgrex.query(conn, lock, [@all_stream_id], opts),
          {:ok, %Postgrex.Result{num_rows: count}} <-
@@ -170,6 +181,20 @@ defmodule Decree.Store.Storage.DeleteStream do
         )
 
         reply
+    end
+  end
+
+  # The deletion counter, raised by one in the delete's own transaction, so it and the rows the
+  # delete removed become visible together. Within a store's life its value never goes back:
+  # every hard delete, every tag deletion and every reset raises it, and nothing lowers it. Its
+  # row lock is held to the commit, so deletes serialise on it from here. A store without the
+  # table answers `undefined_table`, which fails the delete and rolls it back whole: a delete
+  # the counter misses is never allowed.
+  defp bump_deletion_counter(conn, schema, opts) do
+    case Postgrex.query(conn, Statements.bump_deletion_counter(schema), [], opts) do
+      {:ok, %Postgrex.Result{num_rows: 1}} -> :ok
+      {:ok, %Postgrex.Result{num_rows: 0}} -> {:error, :deletion_counter_missing}
+      {:error, _error} = reply -> reply
     end
   end
 

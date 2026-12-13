@@ -10,7 +10,8 @@ defmodule Decree.Store.Sql.Reset do
       ~s(SET LOCAL search_path TO "#{schema}";),
       ~s(SET LOCAL eventstore.reset TO 'on';),
       truncate_tables(),
-      seed_all_stream()
+      seed_all_stream(),
+      bump_deletion_counter()
     ]
   end
 
@@ -18,6 +19,14 @@ defmodule Decree.Store.Sql.Reset do
     """
     TRUNCATE TABLE versioned_snapshots, subscriptions, stream_events, streams, events, event_tags, event_types
     RESTART IDENTITY;
+    """
+  end
+
+  # A reset removes every event, so it raises the deletion counter as a delete does, and never
+  # truncates it: within a store's life the counter's value never goes back.
+  defp bump_deletion_counter do
+    """
+    UPDATE deletion_counter SET value = value + 1;
     """
   end
 

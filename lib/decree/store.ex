@@ -446,6 +446,25 @@ defmodule Decree.Store do
   matches nothing there, and an item of the event's type alone still matches, in a read and
   in a condition alike.
 
+  **The deletion counter.** A store holds one row, `deletion_counter`, whose `value` every hard
+  delete and every `c:delete_stream_tags/3` call raises by one, in the delete's own
+  transaction, so the counter and the deleted rows become visible together. A tag deletion
+  raises it even when it deletes no row, and a reset raises it too; a soft delete does not,
+  since no read filters on it. Nothing lowers it, so within a store's life a value read
+  earlier and equal to the current one means no hard delete, tag deletion or reset has
+  committed since. It counts the deletes these functions make, a personal-field key stream's
+  hard delete among them, and nothing else: a host's own SQL on the store's tables, such as a
+  repair writing tag rows or a delete of rows no query names, does not move it. Store
+  migration 1.13.0 creates it. A delete on a store without it fails
+  with Postgres's `undefined_table` error and rolls back whole, so run the migration before
+  any instance of this release deletes.
+
+  The increment holds the counter's row until the delete commits, so deletes serialise on it.
+  A hard delete takes it last; a tag deletion takes it after the stream's row and before
+  `$all`, so no delete waits on it while holding the append lock, and no append takes it. A
+  transaction that deletes two streams, concurrently with another delete, can deadlock on it:
+  the victim rolls back whole, answers the raw `deadlock_detected` error and can be retried.
+
   """
 
   @type t :: module
