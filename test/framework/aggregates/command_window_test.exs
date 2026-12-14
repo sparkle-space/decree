@@ -522,7 +522,7 @@ defmodule Decree.Aggregates.CommandWindowTest do
       assert condition[:target] == Account
 
       assert [{%{items: 2}, metadata}] = received(@read)
-      assert metadata == %{application: App, decision: Account, attempt: 1}
+      assert metadata == %{application: App, decision: Account, attempt: 1, incremental: false}
     end
 
     test "a rule route reads its items with the command item, in one read and one condition" do

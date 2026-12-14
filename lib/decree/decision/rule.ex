@@ -268,7 +268,8 @@ defmodule Decree.Decision.Rule do
   `[:decree, :decision, :refused]` are those of `Decree.Decision`, with `decision` being the rule:
 
     - `:read` fires once per attempt that read anything and passed the index check, and
-      `fold_time` is what step 3 took after it.
+      `fold_time` is what step 3 took after it. Its `incremental` is always `false`: an
+      aggregate's retry reads in full, so it has no `extension_matched_events`.
     - `:retry` fires for `:append_condition_failed`, and on an aggregate that declares a command
       window also for `:new_command_match`, a command match only the rule's second read has. A
       lost expected version has no event of its own, on this route as on a plain one.

@@ -52,6 +52,14 @@ defmodule Decree.Decision.Dispatch do
     # length when it declares one. `decision` is then the route's rule, or nil.
     :aggregate,
     :window_ms,
+    # Across one dispatch's attempts and no longer: a failed attempt's read, kept for the next
+    # attempt only (`retain/4`); on an attempt decided on an extension, that read's matched
+    # events, for telemetry; and how many attempts were decided on an extension and how many
+    # fell back to the full read.
+    :retained,
+    :extension,
+    incremental: 0,
+    fallbacks: 0,
     attempt: 1
   ]
 
@@ -79,9 +87,11 @@ defmodule Decree.Decision.Dispatch do
       context: context
     }
 
-    {result, attempts} = run(dispatch)
+    {result, attempts, counts} = run(dispatch)
 
-    telemetry_stop(result, start_time, Map.put(metadata, :attempts, attempts))
+    stop_metadata = metadata |> Map.put(:attempts, attempts) |> Map.merge(counts)
+
+    telemetry_stop(result, start_time, stop_metadata)
     answer(result, context)
   end
 
@@ -314,7 +324,7 @@ defmodule Decree.Decision.Dispatch do
     with {:ok, dispatch} <- ready(dispatch) do
       attempt(dispatch)
     else
-      {:error, _reason} = error -> {error, 0}
+      {:error, _reason} = error -> {error, 0, counts(dispatch)}
     end
   rescue
     error ->
@@ -324,13 +334,13 @@ defmodule Decree.Decision.Dispatch do
         "#{inspect(decision)} raised: " <> RedactedError.format_reduced(error, stacktrace)
       )
 
-      {{:error, error, stacktrace}, nil}
+      {{:error, error, stacktrace}, nil, %{}}
   catch
     kind, value ->
       reduced = RedactedError.reduce(value)
       Logger.error(fn -> "#{inspect(decision)} left by #{kind}: #{inspect(reduced)}" end)
 
-      {{:left, kind, reduced, RedactedError.scrub_stacktrace(__STACKTRACE__)}, nil}
+      {{:left, kind, reduced, RedactedError.scrub_stacktrace(__STACKTRACE__)}, nil, %{}}
   end
 
   # A decision on `evolve/3` folds with its items' keys, which may name an id, and a raise can
@@ -403,15 +413,43 @@ defmodule Decree.Decision.Dispatch do
     end
   end
 
-  defp attempt(%__MODULE__{attempt: attempt} = dispatch) do
-    case cycle(dispatch) do
-      {:retry, reason} -> retry(dispatch, reason)
-      result -> {result, attempt}
+  defp attempt(%__MODULE__{retained: nil} = dispatch), do: attempted(dispatch, cycle(dispatch))
+
+  # An attempt after a failed condition, with the failed attempt's read kept. Step 1 runs again:
+  # `query/2` is called as on any attempt. When it answers the kept read's items, in the same
+  # layout, the attempt is decided on that read and its extension. Otherwise, or when the
+  # extension says the kept read may no longer be what a full read would answer, it runs steps
+  # 1 to 8 on what `query/2` answered this time, a refusal included. An extended attempt's
+  # `read_time` is the extension's read and checks alone; a fallback's holds step 1, as any
+  # full read's does, and leaves the extension out.
+  defp attempt(%__MODULE__{retained: retained} = dispatch) do
+    dispatch = %__MODULE__{dispatch | retained: nil}
+    step_1 = System.monotonic_time()
+    first = first_read(dispatch)
+    step_1 = System.monotonic_time() - step_1
+
+    case extend(dispatch, retained, first, System.monotonic_time()) do
+      {:incremental, dispatch, answer} ->
+        attempted(%__MODULE__{dispatch | incremental: dispatch.incremental + 1}, answer)
+
+      {:fallback, _reason} ->
+        dispatch = %__MODULE__{dispatch | fallbacks: dispatch.fallbacks + 1}
+
+        attempted(dispatch, cycle(dispatch, first, step_1))
     end
   end
 
-  # From step 1, on what the store holds now.
-  defp retry(%__MODULE__{context: context, attempt: attempt} = dispatch, reason) do
+  defp attempted(%__MODULE__{attempt: attempt} = dispatch, answer) do
+    case answer do
+      {:retry, reason} -> retry(dispatch, reason, nil)
+      {:retry, reason, retained} -> retry(dispatch, reason, retained)
+      result -> {result, attempt, counts(dispatch)}
+    end
+  end
+
+  # From step 1, on what the store holds now; or, with `retained`, from the kept read and what
+  # the store holds past it. Either way the next attempt only.
+  defp retry(%__MODULE__{context: context, attempt: attempt} = dispatch, reason, retained) do
     case ExecutionContext.retry(context) do
       {:ok, context} ->
         :telemetry.execute(@retry, %{attempt: attempt}, %{
@@ -420,11 +458,22 @@ defmodule Decree.Decision.Dispatch do
           reason: reason
         })
 
-        attempt(%__MODULE__{dispatch | context: context, attempt: attempt + 1})
+        attempt(%__MODULE__{
+          dispatch
+          | context: context,
+            attempt: attempt + 1,
+            retained: retained,
+            extension: nil
+        })
 
       {:error, :too_many_attempts} = error ->
-        {error, attempt}
+        {error, attempt, counts(dispatch)}
     end
+  end
+
+  # What the execute span's stop names, on every stop.
+  defp counts(%__MODULE__{incremental: incremental, fallbacks: fallbacks}) do
+    %{incremental_attempts: incremental, incremental_fallbacks: fallbacks}
   end
 
   # Steps 1 to 8, once. Key lookups are remembered for this attempt and no longer, so a retry
@@ -432,18 +481,164 @@ defmodule Decree.Decision.Dispatch do
   defp cycle(%__MODULE__{} = dispatch) do
     started = System.monotonic_time()
 
-    with {:ok, merged, reads, answers, tags} <- reads(dispatch, started),
-         read_time = System.monotonic_time() - started,
-         {:ok, state} <- fold(dispatch, merged, reads, read_time, answers),
+    dispatch |> reads(started) |> decide_on(dispatch, started)
+  end
+
+  # The same, on step 1's answer up to the read, already taken on this attempt in `step_1`
+  # native units, which the read's time holds.
+  defp cycle(%__MODULE__{} = dispatch, first, step_1) do
+    started = System.monotonic_time() - step_1
+
+    dispatch |> reads(first, started) |> decide_on(dispatch, started)
+  end
+
+  # Steps 4 to 8, on what steps 1 to 3 answered.
+  defp decide_on({:ok, merged, reads, answers, tags}, %__MODULE__{} = dispatch, started) do
+    read_time = System.monotonic_time() - started
+
+    with {:ok, state} <- fold(dispatch, merged, reads, read_time, answers),
          :ok <- admit(dispatch, state),
          {:ok, mode} <- classify(dispatch, merged, tags) do
-      decide(mode, dispatch, state, merged, reads)
+      mode |> decide(dispatch, state, merged, reads) |> retain(dispatch, merged, reads)
     end
   end
 
+  defp decide_on(answer, %__MODULE__{}, _started), do: answer
+
+  # A failed condition keeps this attempt's merged read, as the store answered it (decryption
+  # never touches it), with its one read's layout, for the next attempt only. Not for a decision
+  # with `followup_query/3`: extending a second read would need it run again over the union.
+  # Nor when the facts at or below its `after` do not enable the activation item's family:
+  # step 3 requires nothing of that family, so a repair under way, or a family never enabled,
+  # can write its rows at or below `after` with no fact past it, and only a full read sees
+  # them.
+  defp retain(
+         {:retry, :append_condition_failed} = answer,
+         %__MODULE__{bounds: %{followup_query?: false}} = dispatch,
+         %Merged{} = merged,
+         [%Read{} = read]
+       ) do
+    if activation_enabled?(dispatch, merged) do
+      {:retry, :append_condition_failed, %{merged: merged, read: read}}
+    else
+      answer
+    end
+  end
+
+  defp retain(answer, %__MODULE__{}, _merged, _reads), do: answer
+
+  defp activation_enabled?(%__MODULE__{bounds: bounds}, %Merged{} = merged) do
+    %{index_families: families} = bounds
+
+    Index.activation_enabled?(
+      Map.get(bounds, :activation),
+      merged,
+      framework_tags(merged),
+      families
+    )
+  end
+
+  # Steps 1 to 3 on the kept read and one read of the same items, in the same layout, from its
+  # `after + 1`, with a fresh head, `read_at` and deletion counter, counted so that the two
+  # together reach `max_events + 1` at most. Positions are assigned under `$all`'s lock and the
+  # append is the only writer of `stream_events` and `event_tags`, so nothing an append writes
+  # lands at or below an `after` once read: with no deletion and no repair since, a full read
+  # now would answer the kept events and then the extension's, cut at the same place.
+  #
+  # It falls back to step 1 when the extension holds a command match (a new command match
+  # starts over from step 1, as on any read), or any tag index fact (a repair writes tag rows
+  # at or below the kept `after` between a disable and an enable, and only a full read sees
+  # them), or when the deletion counter moved since the kept read or cannot be compared (a hard
+  # delete or a tag deletion at or below the kept `after` fails no condition, and only a full
+  # read sees it). A repair whose disable is at or below the kept `after` leaves no fact here,
+  # and needs none: step 3 refused the kept read on any family its own items and the command
+  # item require, and `retain/4` kept none whose activation item's family was not enabled.
+  #
+  # Otherwise every check of steps 1 to 3 runs again over the union, as on a fresh read:
+  # `max_events`, the index and activation, all with the extension's `after`. Then steps 4 to
+  # 8 run as on any read: fresh key lookups, decryption and a fold of the whole union from
+  # `initial_state/0`, `admit/2`, classification at the extension's `read_at`, and
+  # `decide/2`, whose condition holds the same items with the extension's `after`.
+  #
+  # It runs only when this attempt's step 1 answered the kept read exactly (`===`, so a key of
+  # `1.0` is not the kept `1`): the same items in the same layout. Any other answer, a refusal
+  # or nothing to read included, falls back, and the attempt runs on that answer.
+  defp extend(
+         %__MODULE__{} = dispatch,
+         %{merged: %Merged{} = retained, read: %Read{} = read},
+         {:ok, %Read{} = first},
+         started
+       )
+       when first === read do
+    case extension_query(dispatch, read, retained) do
+      {:ok, %ReadResult{} = result} ->
+        case fallback(retained, read, result) do
+          nil ->
+            dispatch = %__MODULE__{dispatch | extension: %{matched: length(result.events)}}
+            merged = Read.extend(retained, result)
+
+            answer =
+              with :ok <- within_events(dispatch, merged, [read], started),
+                   tags = framework_tags(merged),
+                   :ok <- check_tag_index(dispatch, merged, [read], tags),
+                   :ok <- Index.activated(merged) do
+                decide_on({:ok, merged, [read], %{}, tags}, dispatch, started)
+              end
+
+            {:incremental, dispatch, answer}
+
+          reason ->
+            {:fallback, reason}
+        end
+
+      # What a full read would answer: it reads the same positions past the kept `after`.
+      {:error, _reason} = error ->
+        {:incremental, dispatch, error}
+    end
+  end
+
+  defp extend(%__MODULE__{}, _retained, _first, _started), do: {:fallback, :query_changed}
+
+  # Why the kept read and its extension may not be what a full read would answer, or nil. A
+  # counter that is not an integer on either side is never equal to anything.
+  defp fallback(%Merged{} = retained, %Read{} = read, %ReadResult{} = result) do
+    cond do
+      Read.command_match?(read, result) ->
+        :new_command_match
+
+      Read.index_fact?(read, result) ->
+        :index_fact
+
+      not (is_integer(retained.deletion_counter) and is_integer(result.deletion_counter) and
+               retained.deletion_counter == result.deletion_counter) ->
+        :deletion_counter
+
+      true ->
+        nil
+    end
+  end
+
+  defp extension_query(%__MODULE__{} = dispatch, %Read{items: items} = read, %Merged{} = kept) do
+    %__MODULE__{application: application, bounds: bounds, command_tag: command_tag} = dispatch
+
+    EventStore.read_query(application, items,
+      from: kept.after + 1,
+      count: bounds.max_events + 1 - Read.matched_count(kept),
+      command_tag: command_tag,
+      tag_items: read.framework_indexes,
+      position_items: List.wrap(read.index_index),
+      deletion_counter: true
+    )
+  rescue
+    _error in UnknownEventTypeError -> {:error, :unknown_event_type}
+  end
+
   # Steps 1 to 3, the part a rule shares.
-  defp reads(%__MODULE__{} = dispatch, started) do
-    with {:ok, read} <- first_read(dispatch),
+  defp reads(%__MODULE__{} = dispatch, started),
+    do: reads(dispatch, first_read(dispatch), started)
+
+  defp reads(%__MODULE__{} = dispatch, first, started) do
+    with {:ok, read} <- first,
          {:ok, result} <- read_query(dispatch, read),
          merged = Read.first(read, result),
          :ok <- within_events(dispatch, merged, [read], started),
@@ -605,15 +800,24 @@ defmodule Decree.Decision.Dispatch do
   defp read_query(%__MODULE__{} = dispatch, %Read{items: items} = read) do
     %__MODULE__{application: application, bounds: bounds, command_tag: command_tag} = dispatch
 
-    EventStore.read_query(application, items,
-      count: bounds.max_events + 1,
-      command_tag: command_tag,
-      tag_items: read.framework_indexes,
-      position_items: List.wrap(read.index_index)
+    EventStore.read_query(
+      application,
+      items,
+      [
+        count: bounds.max_events + 1,
+        command_tag: command_tag,
+        tag_items: read.framework_indexes,
+        position_items: List.wrap(read.index_index)
+      ] ++ deletion_counter(dispatch)
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
   end
+
+  # A decision's read answers the deletion counter, so that a retry can tell whether a deletion
+  # ran since. A read in an aggregate's process keeps nothing between attempts, so it reads none.
+  defp deletion_counter(%__MODULE__{aggregate: nil}), do: [deletion_counter: true]
+  defp deletion_counter(%__MODULE__{}), do: []
 
   # The tags of every position a framework item matched, as the reads answered them, with no
   # statement of their own.
@@ -1038,11 +1242,22 @@ defmodule Decree.Decision.Dispatch do
       fold_time: fold_time
     }
 
-    :telemetry.execute(@read, measurements, %{
+    metadata = %{
       application: dispatch.application,
       decision: named(dispatch),
-      attempt: dispatch.attempt
-    })
+      attempt: dispatch.attempt,
+      incremental: not is_nil(dispatch.extension)
+    }
+
+    :telemetry.execute(@read, incremental_read(dispatch, measurements), metadata)
+  end
+
+  # An attempt decided on an extension adds the extension's own matched events. `matched_events`
+  # is the union's, as `max_events` counts it, and `read_time` the extension's read and checks.
+  defp incremental_read(%__MODULE__{extension: nil}, measurements), do: measurements
+
+  defp incremental_read(%__MODULE__{extension: %{matched: matched}}, measurements) do
+    Map.put(measurements, :extension_matched_events, matched)
   end
 
   # What logs and telemetry name: the decision or the rule, or on a windowed aggregate's route
@@ -1059,13 +1274,13 @@ defmodule Decree.Decision.Dispatch do
   end
 
   defp telemetry_stop({:error, error, stacktrace}, start_time, metadata) do
-    metadata = Map.delete(metadata, :attempts)
+    metadata = Map.drop(metadata, [:attempts, :incremental_attempts, :incremental_fallbacks])
 
     Telemetry.exception(@execute, start_time, :error, error, stacktrace, metadata)
   end
 
   defp telemetry_stop({:left, kind, value, stacktrace}, start_time, metadata) do
-    metadata = Map.delete(metadata, :attempts)
+    metadata = Map.drop(metadata, [:attempts, :incremental_attempts, :incremental_fallbacks])
 
     Telemetry.exception(@execute, start_time, kind, value, stacktrace, metadata)
   end

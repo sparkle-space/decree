@@ -464,9 +464,10 @@ defmodule Decree.Decision do
   command and its metadata.
 
   Two things retry: the store's `{:error, :append_condition_failed}`, and a command match
-  only the second read has (step 2). Each runs the dispatch again from step 1 while
-  `retry_attempts` lasts, and spent answers `{:error, :too_many_attempts}`, never a
-  duplicate. A dispatch that overruns its timeout
+  only the second read has (step 2). Each runs the dispatch again while `retry_attempts`
+  lasts, and spent answers `{:error, :too_many_attempts}`, never a duplicate. A command match
+  runs it again from step 1. A failed condition does too, unless the attempt that failed can
+  be extended instead (see "Incremental retry"). A dispatch that overruns its timeout
   answers `{:error, :decision_execution_timeout}`, whether or not its append landed, and
   one whose task died answers `{:error, :decision_execution_failed}`.
 
@@ -501,6 +502,51 @@ defmodule Decree.Decision do
   `:invalid_required_tag_kinds` for an event answering what is not a list, which preparing
   answers, or a list that is not kinds, which the store answers.
 
+  ## Incremental retry
+
+  A failed condition means an event the condition's items match committed past the read's
+  `after`. The retry after it reads only past that `after`, when it can. A decision with no
+  `c:followup_query/3` keeps the failed attempt's read, as the store answered it, for the next
+  attempt of the same dispatch and no longer, so nothing is kept between dispatches. That
+  attempt calls `c:query/2` again, as every attempt does. When it answers the kept read's
+  items, the attempt reads the same items, the decision's and the framework's, from the kept
+  `after + 1`,
+  in one statement with a fresh `after` and `read_at`, counted so that the two reads together
+  reach `max_events + 1` at most. It then decides over the two reads together as over one
+  read: `max_events`, the index and activation checks, fresh key lookups and
+  decryption, a fold of every event from `c:initial_state/0`, never from a kept state,
+  `c:admit/2`, classification at the new `read_at`, and `c:decide/2`. The condition holds the
+  same items with the new `after`.
+
+  Every event at or below an `after` had committed when it was read, and nothing an append
+  writes lands there later, so with no deletion and no repair since, a full read now would
+  answer the kept events and then the new ones. The attempt reads in full, from step 1, when
+  that may not hold:
+
+    - the new read holds a command match, which starts over from step 1 as on any read;
+    - the store's deletion counter moved since the kept read, or either read has none to
+      compare (see "Deletable streams" in `Decree.Store`): a hard delete or a tag deletion at
+      or below the kept `after` fails no condition;
+    - the new read holds a tag index fact, an enable or a disable of any family: a repair
+      writes tag rows for events at or below the kept `after` between its disable and its
+      enable (see `Decree.Store.TagIndex`, "The lifecycle").
+
+  A decision with `c:followup_query/3` keeps nothing, so every retry reads in full. Nor does a
+  decision with `activation:` whose read found its activation item's family not enabled by the
+  facts at or below `after`: step 3 requires nothing of that family (see "Activation"), so a
+  repair whose disable is at or below the kept `after`, or a family never enabled, can write
+  its rows there with no fact past it for the new read to hold.
+
+  When `c:query/2` answers other items than the kept read's, the attempt reads in full the
+  items it answered, and when it answers an error, that error is the dispatch's answer, as on
+  any attempt. On an attempt that extends the kept read, the kept events are not read, upcast
+  or deserialized again.
+
+  Each read of a decision reads the deletion counter, so the store needs store migration
+  1.13.0, and every instance on the store must run a release that raises the counter (0.9.0
+  or later) before any instance runs one with the incremental retry: a delete made by an
+  older release does not move it, and a retry could miss it.
+
   ## Bounds
 
       use Decree.Decision,
@@ -533,8 +579,10 @@ defmodule Decree.Decision do
       10,001, about the same, inside the router's default dispatch timeout of 5,000 ms; at
       100,000 a dispatch took seconds and came within reach of that timeout. The events
       measured needed no upcasting and carried no personal fields, so a fold that upcasts
-      or decrypts costs more. The read takes no lock, but each retry after a failed
-      condition reads again, so a contended decision's tail grows with its matched events.
+      or decrypts costs more. The read takes no lock. A retry after a failed condition reads
+      only past the kept read when it can (see "Incremental retry"), but it folds every
+      matched event again, and a retry that reads in full reads them all again, so a
+      contended decision's tail still grows with its matched events.
       The repository's `test/store/manual/decision_read_bench.exs`, which the package does
       not ship, measures a store's own figures.
     - `max_batch_events` counts new events, across every member. `$all` is held for each
@@ -553,8 +601,11 @@ defmodule Decree.Decision do
   ## Telemetry
 
     - `[:decree, :decision, :execute, :start | :stop | :exception]`, a span, with metadata
-      `application`, `decision`, `stream_uuid` and `execution_context`, and on stop `attempts`
-      and `events` or `error`. On exception `kind` is `:error`, `:exit` or `:throw`, and
+      `application`, `decision`, `stream_uuid` and `execution_context`, and on stop `attempts`,
+      `incremental_attempts`, `incremental_fallbacks` and `events` or `error`.
+      `incremental_attempts` counts the attempts that extended a kept read and
+      `incremental_fallbacks` those that kept one but read in full instead (see "Incremental
+      retry"), each 0 when none did. On exception `kind` is `:error`, `:exit` or `:throw`, and
       `reason` and `stacktrace` are what "Answers" and "Personal fields" leave of them. As on
       an aggregate's span, `execution_context` holds the command and its metadata in the clear,
       `events` are the new events before they are encrypted, and `error` is the answer. The
@@ -569,7 +620,15 @@ defmodule Decree.Decision do
       `max_events` included, and none for one refused at step 3. Measurements `items`, `probes`, `matched_events`, `read_time`
       and `fold_time`, the last two in native units, `fold_time` 0 when refused.
       `matched_events` is what `max_events` counts, so no fact only the index item matched.
-      Metadata `application`, `decision` and `attempt`.
+      Metadata `application`, `decision`, `attempt` and `incremental`, `true` on an attempt
+      that extended a kept read and `false` on every other. On such an attempt
+      `matched_events` counts the kept read and the extension together, as `max_events` does,
+      `read_time` is the extension's read and checks alone, `fold_time` is the fold of every
+      event, and the measurement `extension_matched_events` is the extension's own matched
+      events. An attempt that falls back on what its extension holds sends the extension and
+      then the full read, and one whose `c:query/2` answered other items sends the full read
+      alone. Either emits one event, for the full read: its `read_time` holds step 1, as any
+      full read's does, and leaves the extension out.
     - `[:decree, :decision, :retry]`, measurement `attempt`, the one that failed. Metadata
       `application`, `decision` and `reason`, `:append_condition_failed` or
       `:new_command_match`.
