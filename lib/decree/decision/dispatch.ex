@@ -508,16 +508,35 @@ defmodule Decree.Decision.Dispatch do
   # A failed condition keeps this attempt's merged read, as the store answered it (decryption
   # never touches it), with its one read's layout, for the next attempt only. Not for a decision
   # with `followup_query/3`: extending a second read would need it run again over the union.
+  # Nor when the facts at or below its `after` do not enable the activation item's family:
+  # step 3 requires nothing of that family, so a repair under way, or a family never enabled,
+  # can write its rows at or below `after` with no fact past it, and only a full read sees
+  # them.
   defp retain(
-         {:retry, :append_condition_failed},
-         %__MODULE__{bounds: %{followup_query?: false}},
+         {:retry, :append_condition_failed} = answer,
+         %__MODULE__{bounds: %{followup_query?: false}} = dispatch,
          %Merged{} = merged,
          [%Read{} = read]
        ) do
-    {:retry, :append_condition_failed, %{merged: merged, read: read}}
+    if activation_enabled?(dispatch, merged) do
+      {:retry, :append_condition_failed, %{merged: merged, read: read}}
+    else
+      answer
+    end
   end
 
   defp retain(answer, %__MODULE__{}, _merged, _reads), do: answer
+
+  defp activation_enabled?(%__MODULE__{bounds: bounds}, %Merged{} = merged) do
+    %{index_families: families} = bounds
+
+    Index.activation_enabled?(
+      Map.get(bounds, :activation),
+      merged,
+      framework_tags(merged),
+      families
+    )
+  end
 
   # Steps 1 to 3 on the kept read and one read of the same items, in the same layout, from its
   # `after + 1`, with a fresh head, `read_at` and deletion counter, counted so that the two
@@ -531,7 +550,9 @@ defmodule Decree.Decision.Dispatch do
   # at or below the kept `after` between a disable and an enable, and only a full read sees
   # them), or when the deletion counter moved since the kept read or cannot be compared (a hard
   # delete or a tag deletion at or below the kept `after` fails no condition, and only a full
-  # read sees it).
+  # read sees it). A repair whose disable is at or below the kept `after` leaves no fact here,
+  # and needs none: step 3 refused the kept read on any family its own items and the command
+  # item require, and `retain/4` kept none whose activation item's family was not enabled.
   #
   # Otherwise every check of steps 1 to 3 runs again over the union, as on a fresh read:
   # `max_events`, the index and activation, all with the extension's `after`. Then steps 4 to

@@ -20,12 +20,29 @@ defmodule Decree.Decision.Index do
   @spec check(boolean(), [%Read{}], %Merged{}, map(), map()) ::
           :ok | {:error, :tag_index_not_enabled}
   def check(command?, reads, %Merged{} = merged, tags, families) do
+    enabled(command?, Enum.flat_map(reads, & &1.own), merged, tags, families)
+  end
+
+  @doc false
+  # Whether the facts at or below `after` enable every family and key the activation item
+  # names, as `check/5` asks of the reads' own items. Step 3 requires nothing of it, so its
+  # family's rows can be written at or below `after` with no fact past it: by a repair whose
+  # disable is at or below `after`, or for a family never enabled. A failed attempt's read is
+  # kept for an extension only when this holds. A dispatch with no activation item has nothing
+  # to ask.
+  @spec activation_enabled?(Decree.Decision.item() | nil, %Merged{}, map(), map()) :: boolean()
+  def activation_enabled?(nil, %Merged{}, _tags, _families), do: true
+
+  def activation_enabled?(activation, %Merged{} = merged, tags, families) do
+    enabled(false, [activation], merged, tags, families) == :ok
+  end
+
+  defp enabled(command?, items, %Merged{} = merged, tags, families) do
     # Only the facts at or below `after` are folded, in position order: the condition
     # protects that snapshot, and a fact above it, one a second read found, fails the append,
     # whose retry reads it again. A fact with no state tag left could have been a disable, so
     # the fold answers `:error`.
-    with {:ok, required} <-
-           required(command?, Enum.flat_map(reads, & &1.own), families),
+    with {:ok, required} <- required(command?, items, families),
          {:ok, states} <-
            merged
            |> Read.index_fact_positions()

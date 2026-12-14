@@ -531,7 +531,11 @@ defmodule Decree.Decision do
       writes tag rows for events at or below the kept `after` between its disable and its
       enable (see `Decree.Store.TagIndex`, "The lifecycle").
 
-  A decision with `c:followup_query/3` keeps nothing, so every retry reads in full.
+  A decision with `c:followup_query/3` keeps nothing, so every retry reads in full. Nor does a
+  decision with `activation:` whose read found its activation item's family not enabled by the
+  facts at or below `after`: step 3 requires nothing of that family (see "Activation"), so a
+  repair whose disable is at or below the kept `after`, or a family never enabled, can write
+  its rows there with no fact past it for the new read to hold.
 
   When `c:query/2` answers other items than the kept read's, the attempt reads in full the
   items it answered, and when it answers an error, that error is the dispatch's answer, as on
