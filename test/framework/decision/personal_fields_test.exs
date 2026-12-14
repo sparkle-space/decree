@@ -1055,7 +1055,7 @@ defmodule Decree.Decision.PersonalFieldsTest do
 
       assert_received {:telemetry, @read, measurements, metadata}
 
-      assert Enum.sort(Map.keys(metadata)) == [:application, :attempt, :decision]
+      assert Enum.sort(Map.keys(metadata)) == [:application, :attempt, :decision, :incremental]
       assert Enum.all?(Map.values(measurements), &is_integer/1)
     end
 
