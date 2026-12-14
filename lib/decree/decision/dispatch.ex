@@ -415,20 +415,24 @@ defmodule Decree.Decision.Dispatch do
 
   defp attempt(%__MODULE__{retained: nil} = dispatch), do: attempted(dispatch, cycle(dispatch))
 
-  # An attempt after a failed condition, with the failed attempt's read kept: decided on that
-  # read and its extension, or from step 1 when the extension says the kept read may no longer
-  # be what a full read would answer.
+  # An attempt after a failed condition, with the failed attempt's read kept. Step 1 runs again:
+  # `query/2` is called as on any attempt. When it answers the kept read's items, in the same
+  # layout, the attempt is decided on that read and its extension. Otherwise, or when the
+  # extension says the kept read may no longer be what a full read would answer, it runs steps
+  # 1 to 8 on what `query/2` answered this time, a refusal included.
   defp attempt(%__MODULE__{retained: retained} = dispatch) do
     dispatch = %__MODULE__{dispatch | retained: nil}
+    started = System.monotonic_time()
+    first = first_read(dispatch)
 
-    case extend(dispatch, retained) do
+    case extend(dispatch, retained, first, started) do
       {:incremental, dispatch, answer} ->
         attempted(%__MODULE__{dispatch | incremental: dispatch.incremental + 1}, answer)
 
       {:fallback, _reason} ->
         dispatch = %__MODULE__{dispatch | fallbacks: dispatch.fallbacks + 1}
 
-        attempted(dispatch, cycle(dispatch))
+        attempted(dispatch, cycle(dispatch, first))
     end
   end
 
@@ -477,6 +481,13 @@ defmodule Decree.Decision.Dispatch do
     dispatch |> reads(started) |> decide_on(dispatch, started)
   end
 
+  # The same, on step 1's answer up to the read, already taken on this attempt.
+  defp cycle(%__MODULE__{} = dispatch, first) do
+    started = System.monotonic_time()
+
+    dispatch |> reads(first, started) |> decide_on(dispatch, started)
+  end
+
   # Steps 4 to 8, on what steps 1 to 3 answered.
   defp decide_on({:ok, merged, reads, answers, tags}, %__MODULE__{} = dispatch, started) do
     read_time = System.monotonic_time() - started
@@ -523,9 +534,17 @@ defmodule Decree.Decision.Dispatch do
   # 8 run as on any read: fresh key lookups, decryption and a fold of the whole union from
   # `initial_state/0`, `admit/2`, classification at the extension's `read_at`, and
   # `decide/2`, whose condition holds the same items with the extension's `after`.
-  defp extend(%__MODULE__{} = dispatch, %{merged: %Merged{} = retained, read: %Read{} = read}) do
-    started = System.monotonic_time()
-
+  #
+  # It runs only when this attempt's step 1 answered the kept read: the same items in the same
+  # layout. Any other answer, a refusal or nothing to read included, falls back, and the
+  # attempt runs on that answer.
+  defp extend(
+         %__MODULE__{} = dispatch,
+         %{merged: %Merged{} = retained, read: %Read{} = read},
+         {:ok, %Read{} = first},
+         started
+       )
+       when first == read do
     case extension_query(dispatch, read, retained) do
       {:ok, %ReadResult{} = result} ->
         case fallback(retained, read, result) do
@@ -552,6 +571,8 @@ defmodule Decree.Decision.Dispatch do
         {:incremental, dispatch, error}
     end
   end
+
+  defp extend(%__MODULE__{}, _retained, _first, _started), do: {:fallback, :query_changed}
 
   # Why the kept read and its extension may not be what a full read would answer, or nil. A
   # counter that is not an integer on either side is never equal to anything.
@@ -588,8 +609,11 @@ defmodule Decree.Decision.Dispatch do
   end
 
   # Steps 1 to 3, the part a rule shares.
-  defp reads(%__MODULE__{} = dispatch, started) do
-    with {:ok, read} <- first_read(dispatch),
+  defp reads(%__MODULE__{} = dispatch, started),
+    do: reads(dispatch, first_read(dispatch), started)
+
+  defp reads(%__MODULE__{} = dispatch, first, started) do
+    with {:ok, read} <- first,
          {:ok, result} <- read_query(dispatch, read),
          merged = Read.first(read, result),
          :ok <- within_events(dispatch, merged, [read], started),

@@ -43,8 +43,8 @@ defmodule Decree.Decision.Read do
     # read's command matches. `tags` is both reads' tags of the positions a framework item
     # matched, each read answering its own: a tag row takes no update, so where both hold a
     # position either copy will do. `keys` is the keyed items' keys, by merged item index.
-    # `deletion_counter` is the store's deletion counter as the first read answered it, nil
-    # when it read none.
+    # `deletion_counter` is the store's deletion counter as the latest read answered it (the
+    # first read's, until `extend/2` moves it to the extension's), nil when it read none.
     defstruct [
       :events,
       :after,

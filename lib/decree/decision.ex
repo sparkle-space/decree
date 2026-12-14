@@ -508,7 +508,9 @@ defmodule Decree.Decision do
   `after`. The retry after it reads only past that `after`, when it can. A decision with no
   `c:followup_query/3` keeps the failed attempt's read, as the store answered it, for the next
   attempt of the same dispatch and no longer, so nothing is kept between dispatches. That
-  attempt reads the same items, the decision's and the framework's, from the kept `after + 1`,
+  attempt calls `c:query/2` again, as every attempt does. When it answers the kept read's
+  items, the attempt reads the same items, the decision's and the framework's, from the kept
+  `after + 1`,
   in one statement with a fresh `after` and `read_at`, counted so that the two reads together
   reach `max_events + 1` at most. It then decides over the two reads together as over one
   read: `max_events`, the index and activation checks, fresh key lookups and
@@ -531,9 +533,10 @@ defmodule Decree.Decision do
 
   A decision with `c:followup_query/3` keeps nothing, so every retry reads in full.
 
-  On an attempt that extends the kept read, `c:query/2` is not called again and the kept
-  events are not read, upcast or deserialized again. So a decision's `c:query/2` must answer
-  the same items for the same command.
+  When `c:query/2` answers other items than the kept read's, the attempt reads in full the
+  items it answered, and when it answers an error, that error is the dispatch's answer, as on
+  any attempt. On an attempt that extends the kept read, the kept events are not read, upcast
+  or deserialized again.
 
   Each read of a decision reads the deletion counter, so the store needs store migration
   1.13.0, and every instance on the store must run a release that raises the counter (0.9.0
