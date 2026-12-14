@@ -1,8 +1,10 @@
 # Changelog
 
-decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.8.0` to take patches only.
+decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor version (0.2.0) may change the API or the store schema, and its entry here says what changed and how to upgrade. A patch version (0.1.1) does neither. Depend on `~> 0.9.0` to take patches only.
 
 ## Unreleased
+
+## 0.9.0 (2026-12-14)
 
 A store schema change, so this is a minor release: store migration 1.13.0 adds the deletion counter, and a hard delete or tag deletion on a store without it now fails. Nothing reads the counter in this release.
 
