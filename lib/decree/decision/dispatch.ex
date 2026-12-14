@@ -419,20 +419,23 @@ defmodule Decree.Decision.Dispatch do
   # `query/2` is called as on any attempt. When it answers the kept read's items, in the same
   # layout, the attempt is decided on that read and its extension. Otherwise, or when the
   # extension says the kept read may no longer be what a full read would answer, it runs steps
-  # 1 to 8 on what `query/2` answered this time, a refusal included.
+  # 1 to 8 on what `query/2` answered this time, a refusal included. An extended attempt's
+  # `read_time` is the extension's read and checks alone; a fallback's holds step 1, as any
+  # full read's does, and leaves the extension out.
   defp attempt(%__MODULE__{retained: retained} = dispatch) do
     dispatch = %__MODULE__{dispatch | retained: nil}
-    started = System.monotonic_time()
+    step_1 = System.monotonic_time()
     first = first_read(dispatch)
+    step_1 = System.monotonic_time() - step_1
 
-    case extend(dispatch, retained, first, started) do
+    case extend(dispatch, retained, first, System.monotonic_time()) do
       {:incremental, dispatch, answer} ->
         attempted(%__MODULE__{dispatch | incremental: dispatch.incremental + 1}, answer)
 
       {:fallback, _reason} ->
         dispatch = %__MODULE__{dispatch | fallbacks: dispatch.fallbacks + 1}
 
-        attempted(dispatch, cycle(dispatch, first))
+        attempted(dispatch, cycle(dispatch, first, step_1))
     end
   end
 
@@ -481,9 +484,10 @@ defmodule Decree.Decision.Dispatch do
     dispatch |> reads(started) |> decide_on(dispatch, started)
   end
 
-  # The same, on step 1's answer up to the read, already taken on this attempt.
-  defp cycle(%__MODULE__{} = dispatch, first) do
-    started = System.monotonic_time()
+  # The same, on step 1's answer up to the read, already taken on this attempt in `step_1`
+  # native units, which the read's time holds.
+  defp cycle(%__MODULE__{} = dispatch, first, step_1) do
+    started = System.monotonic_time() - step_1
 
     dispatch |> reads(first, started) |> decide_on(dispatch, started)
   end
@@ -535,16 +539,16 @@ defmodule Decree.Decision.Dispatch do
   # `initial_state/0`, `admit/2`, classification at the extension's `read_at`, and
   # `decide/2`, whose condition holds the same items with the extension's `after`.
   #
-  # It runs only when this attempt's step 1 answered the kept read: the same items in the same
-  # layout. Any other answer, a refusal or nothing to read included, falls back, and the
-  # attempt runs on that answer.
+  # It runs only when this attempt's step 1 answered the kept read exactly (`===`, so a key of
+  # `1.0` is not the kept `1`): the same items in the same layout. Any other answer, a refusal
+  # or nothing to read included, falls back, and the attempt runs on that answer.
   defp extend(
          %__MODULE__{} = dispatch,
          %{merged: %Merged{} = retained, read: %Read{} = read},
          {:ok, %Read{} = first},
          started
        )
-       when first == read do
+       when first === read do
     case extension_query(dispatch, read, retained) do
       {:ok, %ReadResult{} = result} ->
         case fallback(retained, read, result) do

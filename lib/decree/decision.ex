@@ -621,8 +621,10 @@ defmodule Decree.Decision do
       `matched_events` counts the kept read and the extension together, as `max_events` does,
       `read_time` is the extension's read and checks alone, `fold_time` is the fold of every
       event, and the measurement `extension_matched_events` is the extension's own matched
-      events. An attempt that falls back sends the extension and then the full read, and
-      emits one event, for the full read: its `read_time` leaves the extension out.
+      events. An attempt that falls back on what its extension holds sends the extension and
+      then the full read, and one whose `c:query/2` answered other items sends the full read
+      alone. Either emits one event, for the full read: its `read_time` holds step 1, as any
+      full read's does, and leaves the extension out.
     - `[:decree, :decision, :retry]`, measurement `attempt`, the one that failed. Metadata
       `application`, `decision` and `reason`, `:append_condition_failed` or
       `:new_command_match`.
