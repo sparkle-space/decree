@@ -40,6 +40,8 @@ defmodule Decree.Store.Sql.Init do
       create_subscriptions_table(),
       create_subscription_index(),
       create_versioned_snapshots_table(column_data_type),
+      create_deletion_counter_table(),
+      seed_deletion_counter(),
       create_schema_migrations_table(),
       record_event_store_schema_version()
     ]
@@ -635,6 +637,27 @@ defmodule Decree.Store.Sql.Init do
     """
   end
 
+  # The deletion counter: one row whose `value` every hard delete, every tag deletion and every
+  # reset raises by one, in its own transaction. The same table as store migration 1.13.0
+  # (priv/decree/store/migrations/v1.13.0.sql) creates.
+  defp create_deletion_counter_table do
+    """
+    CREATE TABLE deletion_counter
+    (
+        id boolean DEFAULT true NOT NULL,
+        value bigint DEFAULT 0 NOT NULL,
+        CONSTRAINT deletion_counter_pkey PRIMARY KEY (id),
+        CONSTRAINT deletion_counter_one_row CHECK (id)
+    );
+    """
+  end
+
+  defp seed_deletion_counter do
+    """
+    INSERT INTO deletion_counter (id, value) VALUES (true, 0);
+    """
+  end
+
   # record execution of upgrade scripts
   defp create_schema_migrations_table do
     """
@@ -650,11 +673,12 @@ defmodule Decree.Store.Sql.Init do
   end
 
   # record current event store schema version. Store migration 1.12.0 changes no schema: it
-  # backfills `event_types` rows, which a new store's appends have always written.
+  # backfills `event_types` rows, which a new store's appends have always written. Store
+  # migration 1.13.0 creates the deletion counter.
   defp record_event_store_schema_version do
     """
     INSERT INTO schema_migrations (major_version, minor_version, patch_version)
-    VALUES (1, 12, 0);
+    VALUES (1, 13, 0);
     """
   end
 end

@@ -446,6 +446,30 @@ defmodule Decree.Store do
   matches nothing there, and an item of the event's type alone still matches, in a read and
   in a condition alike.
 
+  **The deletion counter.** A store holds one row, `deletion_counter`, whose `value` every hard
+  delete and every `c:delete_stream_tags/3` call raises by one, in the delete's own
+  transaction, so the counter and the deleted rows become visible together. A tag deletion
+  raises it even when it deletes no row, and a reset raises it too; a soft delete does not,
+  since no read filters on it. Nothing lowers it, so within a store's life a value read
+  earlier and equal to the current one means no hard delete, tag deletion or reset has
+  committed since. It counts the deletes these functions make, a personal-field key stream's
+  hard delete among them, and nothing else: a host's own SQL on the store's tables, such as a
+  repair writing tag rows or a delete of rows no query names, does not move it. Nor does a
+  delete by an instance of a release before this one, so an equal value proves nothing until
+  every instance on the store runs this release or later. Store migration 1.13.0 creates it. A delete or a reset on a store without it fails with
+  Postgres's `undefined_table` error and rolls back whole, so run the migration before any
+  instance of this release deletes. With the table but no row, a delete answers
+  `{:error, :deletion_counter_missing}` and a reset raises; neither goes uncounted.
+
+  The increment holds the counter's row until the delete commits, so deletes serialise on it.
+  Each delete takes it right after its own stream's row and before anything else: before a
+  hard delete touches an event's rows, and before a tag deletion takes `$all`. So a delete
+  waits on it holding only its own stream's row, never the append lock, and no append takes
+  it. A caller's transaction that holds other locks when it deletes (an earlier append's
+  `$all`, a second stream's row) waits on the counter holding them too, and can deadlock
+  with another delete: the victim rolls back whole, answers the raw `deadlock_detected` error
+  and can be retried.
+
   """
 
   @type t :: module

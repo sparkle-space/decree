@@ -4,6 +4,14 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+A store schema change, so this is a minor release: store migration 1.13.0 adds the deletion counter, and a hard delete or tag deletion on a store without it now fails. Nothing reads the counter in this release.
+
+- **Changed: every hard delete, every tag deletion and every reset raises a deletion counter.** Store migration 1.13.0 creates `deletion_counter`, one row whose `value` starts at 0. A hard delete (`delete_stream/4` with `:hard`) and a `delete_stream_tags/3` call raise it by one in their own transaction, a tag deletion even when it deletes no row, and a reset raises it too; a soft delete does not. Nothing lowers it, so within a store's life a value read earlier and equal to the current one means no hard delete, tag deletion or reset has committed since. The increment holds the counter's row until the delete commits, so deletes serialise on it. Each delete takes it right after its own stream's row, so it waits holding nothing else of its own; no append takes it. A caller's transaction that holds other locks when it deletes (an earlier append, a second delete) can now deadlock with another delete and answer `deadlock_detected`, which can be retried. A new store records 1.13.0. "Deletable streams" in `Decree.Store` says so.
+
+### Upgrading from 0.8.x
+
+Run the store migration (`mix decree.store.migrate`, or `Decree.Store.Tasks.Migrate.exec/2` from a release) before any instance of this release deletes: on a store without the table, a hard delete, a tag deletion or a reset fails with Postgres's `undefined_table` error and rolls back whole. The migration only creates a table, so instances of the previous release run beside it unchanged; they delete without raising the counter, which is harmless while nothing reads it. Any later release that reads the counter needs every instance on the store to run this release or later first.
+
 ## 0.8.1 (2026-12-13)
 
 - **Added: `Decree.PersonalFields.decrypt_recorded_events/2`, which decrypts a list of recorded events with one key lookup per subject.** A reader that needed plaintext for several events called `decrypt_recorded_event/2` once per event, and each call looked every subject up again, so the key source was asked once per event rather than once per subject. `decrypt_recorded_events/2` takes a list, or any other enumerable such as the stream `Decree.EventStore.stream_forward/2` answers, of `Decree.EventStore.RecordedEvent` structs and answers `{:ok, events}`, each decrypted as `decrypt_recorded_event/2` decrypts it and in the order given, or `{:error, :key_unknown}` when any value of any event can't be read, with no partial answer. Each subject is looked up once for the whole list, as a fold looks it up, so a subject's answer holds for every event in it. Nothing that existed changes.

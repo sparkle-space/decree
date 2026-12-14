@@ -1,5 +1,5 @@
 <%!--
-  The third of a hard delete's five statements: see `DeleteStream.hard_delete/3`. Its snapshot
+  The fourth of a hard delete's six statements: see `DeleteStream.hard_delete/3`. Its snapshot
   starts after the stream's row is locked, so it sees everything an append committed while
   that was held, and with the row held nothing can add a `stream_events` row of these events:
   no link exists or can be made. The tag and type rows go here, with the events, because a
@@ -13,9 +13,11 @@
   in that CTE and no other.
 
   `event_tags` rows are locked by `position, tag`, the order `delete_stream_tags` locks them
-  in. The two meet on tag rows only through such a stored link row, with no common lock: this
-  one holds the linking stream's row and that one the subject's. One order means no cycle. A
-  row the other took first is skipped: it is gone, as this statement wants it.
+  in. The two meet on tag rows only through such a stored link row: this one holds the linking
+  stream's row and that one the subject's. Both take the deletion counter right after their
+  own stream's row, before any tag row, so the second waits there for the first to commit, and
+  one order would keep them from a cycle even without it. A row the other took first is
+  skipped: it is gone, as this statement wants it.
 --%>
 WITH deleted_stream_events AS (
   DELETE FROM "<%= schema %>".stream_events

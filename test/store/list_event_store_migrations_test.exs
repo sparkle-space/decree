@@ -39,6 +39,7 @@ defmodule Decree.Store.ListEventStoreMigrationsTest do
         1.10.0    \tpending
         1.11.0    \tpending
         1.12.0    \tpending
+        1.13.0    \tpending
 
       """
 

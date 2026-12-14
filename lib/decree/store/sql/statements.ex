@@ -17,6 +17,7 @@ defmodule Decree.Store.Sql.Statements do
         {:delete_stream_row, [:schema]},
         {:reset_stream_subscriptions, [:schema]},
         {:delete_stream_tags, [:schema]},
+        {:bump_deletion_counter, [:schema]},
         {:insert_subscription, [:schema]},
         {:delete_subscription, [:schema]},
         {:delete_subscription_returning, [:schema]},
