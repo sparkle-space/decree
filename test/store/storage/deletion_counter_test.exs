@@ -207,6 +207,46 @@ defmodule Decree.Store.Storage.DeletionCounterTest do
 
       assert counter(conn) == before + 2
     end
+
+    test "a hard delete waiting on the counter holds only its own stream's row", %{
+      conn: conn,
+      observer: observer,
+      postgrex_config: postgrex_config
+    } do
+      append("a", ["order:1"])
+      before = counter(conn)
+
+      holder = LockSession.start(postgrex_config)
+
+      LockSession.run(holder, fn tx ->
+        Postgrex.query!(tx, "UPDATE public.deletion_counter SET value = value + 1", [])
+      end)
+
+      deleter = LockSession.start(postgrex_config)
+
+      hard_delete =
+        LockSession.start_run(deleter, fn tx ->
+          EventStore.delete_stream("a", :any_version, :hard, conn: tx)
+        end)
+
+      LockSession.wait_until_blocked(observer, deleter.backend, holder.backend)
+
+      # The event's rows are not yet touched: a delete holding the counter can still take them,
+      # so it never waits on a row the waiting delete holds.
+      assert %Postgrex.Result{num_rows: 1} =
+               Postgrex.query!(
+                 observer,
+                 "SELECT position FROM public.event_tags WHERE position = 1 FOR UPDATE NOWAIT",
+                 []
+               )
+
+      _ = LockSession.rollback(holder)
+
+      assert :ok = LockSession.await_run(hard_delete)
+      {:ok, :ok} = LockSession.commit(deleter)
+
+      assert counter(conn) == before + 1
+    end
   end
 
   describe "a store without the counter" do
@@ -237,6 +277,30 @@ defmodule Decree.Store.Storage.DeletionCounterTest do
       assert {:ok, %{1 => ["email:x"]}} = EventStore.read_tags([1])
     end
 
+    test "fails a reset, which rolls back whole", %{
+      conn: conn,
+      config: config,
+      postgrex_config: postgrex_config
+    } do
+      append("a", ["email:x"])
+
+      put_back_on_exit(
+        postgrex_config,
+        "ALTER TABLE IF EXISTS public.deletion_counter_aside RENAME TO deletion_counter"
+      )
+
+      Postgrex.query!(
+        conn,
+        "ALTER TABLE public.deletion_counter RENAME TO deletion_counter_aside",
+        []
+      )
+
+      assert %Postgrex.Error{postgres: %{code: :undefined_table}} =
+               catch_error(Storage.Initializer.reset!(conn, config))
+
+      assert {:ok, [_event]} = EventStore.read_stream_forward("a")
+    end
+
     test "with no row, refuses the delete and deletes nothing", %{
       conn: conn,
       postgrex_config: postgrex_config
@@ -256,6 +320,28 @@ defmodule Decree.Store.Storage.DeletionCounterTest do
                EventStore.delete_stream("a", :any_version, :hard)
 
       assert {:error, :deletion_counter_missing} = EventStore.delete_stream_tags("a", ["email"])
+
+      assert {:ok, [_event]} = EventStore.read_stream_forward("a")
+    end
+
+    test "with no row, fails a reset, which rolls back whole", %{
+      conn: conn,
+      config: config,
+      postgrex_config: postgrex_config
+    } do
+      append("a", ["email:x"])
+      before = counter(conn)
+
+      put_back_on_exit(
+        postgrex_config,
+        "INSERT INTO public.deletion_counter (id, value) VALUES (true, #{before}) " <>
+          "ON CONFLICT (id) DO NOTHING"
+      )
+
+      Postgrex.query!(conn, "DELETE FROM public.deletion_counter", [])
+
+      assert %Postgrex.Error{postgres: %{code: :no_data_found}} =
+               catch_error(Storage.Initializer.reset!(conn, config))
 
       assert {:ok, [_event]} = EventStore.read_stream_forward("a")
     end
