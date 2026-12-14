@@ -80,6 +80,24 @@ defmodule Decree.IncrementalRetryFixtures do
     def decide(state, command), do: command.script.decide.(state, command)
   end
 
+  defmodule Switched do
+    @moduledoc false
+    defstruct [:command_id, :claim_id, :scope, script: %{}]
+  end
+
+  defmodule SwitchedDecision do
+    @moduledoc false
+
+    # Switched on by a `Released` tagged in `tenant_slug`, a family its own items, in `entity`,
+    # do not require, so that family can be disabled while it decides. `max_events: 3`.
+    use Decree.IncrementalRetryFixtures.Deciding,
+      max_events: 3,
+      activation: [
+        types: ["Elixir.Decree.DecisionFixtures.Released"],
+        tags: ["tenant_slug:inc-switch"]
+      ]
+  end
+
   defmodule PersonalPlain do
     @moduledoc false
     defstruct [:command_id, :claim_id, :scope, script: %{}]
@@ -164,6 +182,12 @@ defmodule Decree.IncrementalRetryFixtures do
       identity: :claim_id,
       identity_prefix: "keyedplain-"
     )
+
+    decide(Decree.IncrementalRetryFixtures.Switched,
+      to: Decree.IncrementalRetryFixtures.SwitchedDecision,
+      identity: :claim_id,
+      identity_prefix: "switchedplain-"
+    )
   end
 
   defmodule IncApp do
@@ -173,7 +197,9 @@ defmodule Decree.IncrementalRetryFixtures do
       otp_app: :decree,
       event_store: [
         event_store: Decree.FrameworkEventStore,
-        conditional_appends: [stream_prefixes: ["plain-", "tightplain-", "keyedplain-"]],
+        conditional_appends: [
+          stream_prefixes: ["plain-", "tightplain-", "keyedplain-", "switchedplain-"]
+        ],
         enable_hard_deletes: true
       ],
       registry: :local
@@ -190,7 +216,7 @@ defmodule Decree.Decision.IncrementalRetryTest do
   # back by some tests, so this case is never async.
   use Decree.DecisionStoreCase
 
-  alias Decree.IncrementalRetryFixtures.{IncApp, Keyed, Plain, Tight}
+  alias Decree.IncrementalRetryFixtures.{IncApp, Keyed, Plain, Switched, Tight}
   alias Decree.Store.Config
 
   @retry [:decree, :decision, :retry]
@@ -229,6 +255,27 @@ defmodule Decree.Decision.IncrementalRetryTest do
 
   defp claimed(scope, note),
     do: seed(%Claimed{scope: scope, note: note}, ["scope:" <> scope], IncApp)
+
+  # Holds the first attempt only, on "a" alone, so a retry that decides answers at once.
+  defp holding_first(test) do
+    fn state, command ->
+      if notes(state) == ["a"], do: hold(test, :deciding)
+
+      %Claimed{claim_id: command.claim_id, scope: command.scope, note: "decided"}
+    end
+  end
+
+  # A switch event for `SwitchedDecision`, on a stream no decision owns, at its position.
+  defp released(tags),
+    do: seed(%Released{claim_id: UUID.uuid4(), scope: "switch"}, tags, IncApp)
+
+  # The row a repair writes for a switch event, outside any append.
+  defp switch_row!(position) do
+    sql!(
+      "INSERT INTO event_tags (position, tag, event_type) VALUES ($1, $2, $3)",
+      [position, "tenant_slug:inc-switch", Atom.to_string(Released)]
+    )
+  end
 
   defp notes(state), do: Enum.map(state, & &1.note)
 
@@ -761,6 +808,90 @@ defmodule Decree.Decision.IncrementalRetryTest do
       metadata = stop_metadata(command)
       assert metadata.incremental_attempts == 0
       assert metadata.incremental_fallbacks == 1
+    end
+  end
+
+  describe "keeps the read of a decision with `activation:`" do
+    # Step 3 requires nothing of the activation item's family, so its rows can be written at or
+    # below a kept `after` with no fact past it: a repair under way, or a family never enabled.
+
+    test "only when the facts at or below its `after` enable the activation item's family" do
+      test = self()
+      command = plain([decide: holding_first(test)], Switched)
+      scope = command.scope
+
+      # Two switch events whose `tenant_slug:` rows are missing, as an index built before its
+      # kind was, the repair's disable, then a switch event an append tagged.
+      repaired = for _n <- 1..2, do: released([])
+      disable_index!("tenant_slug")
+      released(["tenant_slug:inc-switch"])
+      claimed(scope, "a")
+
+      task = dispatch_async(command)
+
+      assert_receive {:deciding, pid}
+      claimed(scope, "rival")
+
+      # The repair writes the missing rows, at or below the kept `after`, before its enable.
+      for position <- repaired, do: switch_row!(position)
+      send(pid, :go)
+
+      # A full read now matches "a", "rival" and three switch events: past `max_events`.
+      assert {:error, :decision_query_too_large} = Task.await(task, :infinity)
+      assert stored("switchedplain-" <> command.claim_id, IncApp) == []
+
+      metadata = stop_metadata(command)
+      assert metadata.incremental_attempts == 0
+      assert metadata.incremental_fallbacks == 0
+    end
+
+    @tag :no_index_facts
+    test "and not when the activation item's family was never enabled" do
+      TagIndexFixtures.enable!(App, TagIndexFixtures.families() -- [{"tenant_slug", nil}])
+
+      test = self()
+      command = plain([decide: holding_first(test)], Switched)
+      scope = command.scope
+
+      repaired = for _n <- 1..2, do: released([])
+      released(["tenant_slug:inc-switch"])
+      claimed(scope, "a")
+
+      task = dispatch_async(command)
+
+      assert_receive {:deciding, pid}
+      claimed(scope, "rival")
+
+      for position <- repaired, do: switch_row!(position)
+      send(pid, :go)
+
+      assert {:error, :decision_query_too_large} = Task.await(task, :infinity)
+      assert stored("switchedplain-" <> command.claim_id, IncApp) == []
+
+      metadata = stop_metadata(command)
+      assert metadata.incremental_attempts == 0
+      assert metadata.incremental_fallbacks == 0
+    end
+
+    test "and extends it when they do" do
+      test = self()
+      command = plain([decide: holding_first(test)], Switched)
+      scope = command.scope
+
+      released(["tenant_slug:inc-switch"])
+      claimed(scope, "a")
+
+      task = dispatch_async(command)
+
+      assert_receive {:deciding, pid}
+      claimed(scope, "rival")
+      send(pid, :go)
+
+      assert :ok = Task.await(task, :infinity)
+
+      metadata = stop_metadata(command)
+      assert metadata.incremental_attempts == 1
+      assert metadata.incremental_fallbacks == 0
     end
   end
 
