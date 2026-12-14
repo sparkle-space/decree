@@ -27,7 +27,10 @@ defmodule Decree.IncrementalRetryFixtures do
         def command_window_ms, do: 300_000
 
         def query(command, _tag_context) do
-          [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
+          case command.script do
+            %{query: query} -> query.(command)
+            _script -> [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
+          end
         end
 
         def initial_state, do: []
@@ -174,7 +177,7 @@ defmodule Decree.Decision.IncrementalRetryTest do
   end
 
   defp plain(opts, module \\ Plain) do
-    {script, fields} = Keyword.split(opts, [:decide])
+    {script, fields} = Keyword.split(opts, [:decide, :query])
 
     struct!(
       module,
@@ -334,6 +337,105 @@ defmodule Decree.Decision.IncrementalRetryTest do
       assert {:error, :taken} = Task.await(task, :infinity)
       assert stored("plain-" <> command.claim_id, IncApp) == []
       assert stop_metadata(command).incremental_attempts == 1
+    end
+  end
+
+  describe "calls `query/2` again on every attempt" do
+    test "and extends the kept read when it answers the same items" do
+      test = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        Agent.update(calls, &(&1 + 1))
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
+      end
+
+      command = plain(decide: holding_decide(test), query: query)
+
+      claimed(command.scope, "a")
+      task = dispatch_async(command)
+
+      assert_receive {{:deciding, _state}, pid}
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert_receive {{:deciding, state}, ^pid}
+      assert notes(state) == ["a", "rival"]
+      send(pid, :go)
+
+      assert :ok = Task.await(task, :infinity)
+      assert Agent.get(calls, & &1) == 2
+
+      metadata = stop_metadata(command)
+      assert metadata.incremental_attempts == 1
+      assert metadata.incremental_fallbacks == 0
+    end
+
+    test "and reads in full when it answers other items than the kept read's" do
+      test = self()
+      other = scope()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        scope = if Agent.get_and_update(calls, &{&1, &1 + 1}) == 0, do: command.scope, else: other
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> scope]]]
+      end
+
+      command = plain(decide: holding_decide(test), query: query)
+
+      claimed(command.scope, "a")
+      claimed(other, "b")
+      task = dispatch_async(command)
+
+      assert_receive {{:deciding, state}, pid}
+      assert notes(state) == ["a"]
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert_receive {{:deciding, state}, ^pid}
+      assert notes(state) == ["b"]
+      send(pid, :go)
+
+      assert :ok = Task.await(task, :infinity)
+
+      metadata = stop_metadata(command)
+      assert metadata.attempts == 2
+      assert metadata.incremental_attempts == 0
+      assert metadata.incremental_fallbacks == 1
+    end
+
+    test "and answers its refusal" do
+      test = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
+          _later -> {:error, :moved}
+        end
+      end
+
+      # Holds on the first attempt only, so a retry that decides answers at once.
+      decide = fn
+        [_a], command ->
+          hold(test, :deciding)
+          %Claimed{claim_id: command.claim_id, scope: command.scope, note: "decided"}
+
+        _union, command ->
+          %Claimed{claim_id: command.claim_id, scope: command.scope, note: "decided"}
+      end
+
+      command = plain(decide: decide, query: query)
+
+      claimed(command.scope, "a")
+      task = dispatch_async(command)
+
+      assert_receive {:deciding, pid}
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert {:error, :moved} = Task.await(task, :infinity)
+      assert stored("plain-" <> command.claim_id, IncApp) == []
     end
   end
 
