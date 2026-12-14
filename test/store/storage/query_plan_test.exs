@@ -26,13 +26,15 @@ defmodule Decree.Store.Storage.QueryPlanTest do
   describe "the read" do
     setup :seed
 
-    test "is index-bound for each shape of item, in both directions", context do
+    test "is index-bound for each shape of item, in both directions, with or without the counter",
+         context do
       tag_and_type = {"ix_event_tags_tag_event_type_position", "tag"}
       tag_and_type_type = {"ix_event_tags_tag_event_type_position", "event_type"}
       tag_only = {"event_tags_pkey", "tag"}
       type_only = {"event_types_pkey", "event_type"}
 
-      for direction <- [:forward, :backward],
+      for counter <- [false, true],
+          direction <- [:forward, :backward],
           {items, indexes} <- [
             {[[types: ["type-1"], tags: ["tag-1"]]], [tag_and_type, tag_and_type_type]},
             {[[types: ["type-1", "type-2"], tags: ["tag-1"]]], [tag_and_type, tag_and_type_type]},
@@ -47,7 +49,7 @@ defmodule Decree.Store.Storage.QueryPlanTest do
             {[[tags: ["broad", "tag-1"]]], [tag_only]},
             {[[types: ["type-1"], tags: ["broad", "tag-1"]]], [tag_and_type, tag_and_type_type]}
           ] do
-        plan = explain(context, items, direction)
+        plan = explain(context, items, direction, "tag-1", [0], [], counter)
 
         assert_no_seq_scan(plan, ["event_tags", "event_types", "stream_events"])
         assert_live_event_check(plan)
@@ -62,15 +64,19 @@ defmodule Decree.Store.Storage.QueryPlanTest do
 
     # The `position_items` form (sparkle-space/sparklespace#8313): the same probes, with the
     # position item's uncut, and the same fetch for a bodied hit.
-    test "is index-bound with `position_items`, in both directions", context do
-      for direction <- [:forward, :backward],
+    test "is index-bound with `position_items`, in both directions, with or without the counter",
+         context do
+      for counter <- [false, true],
+          direction <- [:forward, :backward],
           items <- [
             [[types: ["type-1"], tags: ["tag-1"]], [tags: ["tag-2"]]],
             [[tags: ["broad", "tag-1"]], [types: ["type-3"]], [tags: ["tag-2"]]],
             [[types: ["type-1"], tags: ["broad", "tag-1"]], [tags: ["tag-2"]]]
           ] do
         position_items = [length(items) - 1]
-        plan = explain(context, items, direction, "tag-1", position_items, position_items)
+
+        plan =
+          explain(context, items, direction, "tag-1", position_items, position_items, counter)
 
         assert_no_seq_scan(plan, ["event_tags", "event_types", "stream_events"])
         assert_live_event_check(plan)
@@ -484,9 +490,10 @@ defmodule Decree.Store.Storage.QueryPlanTest do
          context,
          items,
          direction,
-         command_tag \\ "tag-1",
-         tag_items \\ [0],
-         positioned \\ []
+         command_tag,
+         tag_items,
+         positioned \\ [],
+         counter \\ false
        ) do
     %{plan_conn: conn, schema: schema} = context
 
@@ -494,7 +501,7 @@ defmodule Decree.Store.Storage.QueryPlanTest do
 
     statement =
       schema
-      |> Reader.Query.read_query_statement(direction, positioned != [])
+      |> Reader.Query.read_query_statement(direction, positioned != [], counter)
       |> IO.iodata_to_binary()
 
     bound = if direction == :forward, do: 0, else: 9_223_372_036_854_775_807
