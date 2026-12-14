@@ -40,11 +40,13 @@ defmodule Decree.Store.Storage.Reader do
   @doc """
   Read the events matching a compiled query, with the `$all` head of the same snapshot, and
   the tags of the matches any of `tag_items` matched. A match only `opts`' `position_items`
-  matched comes with no event.
+  matched comes with no event. With `opts`' `deletion_counter: true`, the deletion counter of
+  the same snapshot too.
   """
   def read_query(conn, query, direction, bound, count, command_tag, tag_items, opts) do
     {correlation_id_type, opts} = Keyword.pop(opts, :correlation_id_type, "uuid")
     {causation_id_type, opts} = Keyword.pop(opts, :causation_id_type, "uuid")
+    counter? = Keyword.get(opts, :deletion_counter, false)
 
     case Reader.Query.read_query(
            conn,
@@ -57,9 +59,20 @@ defmodule Decree.Store.Storage.Reader do
            opts
          ) do
       # The head comes from `$all`'s row, which every store has, so a read answers a row.
-      {:ok, []} -> failed_to_read(@all_stream_id, :stream_not_found)
-      {:ok, rows} -> {:ok, map_rows_to_read_result(rows, correlation_id_type, causation_id_type)}
-      {:error, reason} -> failed_to_read(@all_stream_id, reason)
+      {:ok, []} ->
+        failed_to_read(@all_stream_id, :stream_not_found)
+
+      {:ok, rows} when counter? ->
+        {counter, rows} = take_counter(rows)
+        result = map_rows_to_read_result(rows, correlation_id_type, causation_id_type)
+
+        {:ok, %ReadResult{result | deletion_counter: counter}}
+
+      {:ok, rows} ->
+        {:ok, map_rows_to_read_result(rows, correlation_id_type, causation_id_type)}
+
+      {:error, reason} ->
+        failed_to_read(@all_stream_id, reason)
     end
   end
 
@@ -110,6 +123,9 @@ defmodule Decree.Store.Storage.Reader do
   defp map_rows_to_event_data(rows, correlation_id_type, causation_id_type) do
     {:ok, Reader.EventAdapter.to_event_data(rows, correlation_id_type, causation_id_type)}
   end
+
+  # With the counter, every row starts with it, the same in each, ahead of the head.
+  defp take_counter([[counter | _row] | _rows] = rows), do: {counter, Enum.map(rows, &tl/1)}
 
   # Rows are `[head, read_at, items, command_row_found, stamp, tags | event columns]`. An
   # empty match is one row with `nil` in every column after `read_at`, and `tags` is `nil` for
@@ -251,6 +267,7 @@ defmodule Decree.Store.Storage.Reader do
     def read_query(conn, query, direction, bound, count, command_tag, tag_items, opts) do
       {schema, opts} = Keyword.pop(opts, :schema)
       {position_items, opts} = Keyword.pop(opts, :position_items, [])
+      {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
 
       deletable = Keyword.get(opts, :deletable, [])
       tag_kinds = Keyword.get(deletable, :tag_kinds, [])
@@ -280,18 +297,20 @@ defmodule Decree.Store.Storage.Reader do
 
       case position_items do
         [] ->
-          do_query(conn, read_query_statement(schema, direction), params, opts)
+          do_query(conn, read_query_statement(schema, direction, false, counter), params, opts)
 
         _items ->
-          statement = read_query_statement(schema, direction, true)
+          statement = read_query_statement(schema, direction, true, counter)
 
           do_query(conn, statement, params ++ [position_items], opts)
       end
     end
 
     # `positioned` renders the `position_items` form, with them as `$12`. With none the text is
-    # the plain read's, so a read naming none plans as it always did.
-    def read_query_statement(schema, direction, positioned \\ false) do
+    # the plain read's, so a read naming none plans as it always did. `counter` reads the
+    # deletion counter in `head` and puts it first in every row. Without it the text is the
+    # plain read's, byte for byte.
+    def read_query_statement(schema, direction, positioned \\ false, counter \\ false) do
       {op, order} = bound_and_order(direction)
 
       positions =
@@ -308,7 +327,7 @@ defmodule Decree.Store.Storage.Reader do
           order
         )
 
-      Statements.read_query(schema, positions, order, positioned)
+      Statements.read_query(schema, positions, order, positioned, counter)
     end
 
     # `LIMIT NULL` is `LIMIT ALL`: a position item's probe is never cut.

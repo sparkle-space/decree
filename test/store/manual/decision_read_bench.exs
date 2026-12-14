@@ -34,7 +34,8 @@
 #           changes a small read's cost.
 #   hot   - per size N in `--hot-sizes` and rate in `--hot-rates`, a writer appends a matched
 #           event to the entity at that rate while `--hot-dispatches` dispatches run back to
-#           back: attempts, retries, answers and latency. An unrelated writer appends to its own
+#           back: attempts, retries, answers and latency, each dispatch's attempts read off its
+#           execute span's stop. An unrelated writer appends to its own
 #           stream at `--bystander-rate` throughout, and its append latency is reported beside
 #           an idle baseline.
 #   refuse - the entity of `--refuse-size` events dispatched through each smaller bound: what a
@@ -45,7 +46,13 @@
 #           other with the entity tag; both match the same `--broad-matched` events.
 #   contend - per size N in `--contend-sizes` and K in `--contend-k`, K processes each run
 #           `--contend-dispatches` dispatches back to back on one entity of N events, through a
-#           decision whose own event matches its item: answers, attempts and latency.
+#           decision whose own event matches its item: answers, attempts and latency. Per
+#           dispatch: its answer, wall time and attempts, and, from a release that reports them on
+#           the execute span's stop, how many attempts extended the read a failed attempt kept
+#           (`incremental`), how many read in full (`full`) and how many kept a read but fell back
+#           to a full one (`fallbacks`); nil from a release that does not. The block's totals and
+#           `:too_many_attempts` refusals beside them. The printed line leaves the per-dispatch
+#           list out; the JSON keeps it.
 #   plans - with `auto_explain` loaded for the bench database's sessions, one dispatch per size
 #           and per small decision; the plans go to the server's log, which this run does not read.
 #
@@ -73,6 +80,8 @@
 #   --broad-matched 10          of them, the events the item matches
 #   --work-mem 16MB             set on the bench database before any session opens (default: the
 #                               server's)
+#   --store-timeout-ms 120000   the store's query timeout (default: the store's, 15,000 ms), so a
+#                               read at 1,000,000 can finish under load
 #   --password-file <path>
 #   --out <path>                JSON output (default: under the system tmp directory)
 #   --keep                      keep the database
@@ -386,6 +395,7 @@ defmodule Bench do
           broad_sizes: :string,
           broad_matched: :integer,
           work_mem: :string,
+          store_timeout_ms: :integer,
           hot_intervals_ms: :string,
           contend_sizes: :string,
           contend_k: :string,
@@ -433,6 +443,7 @@ defmodule Bench do
       broad_sizes: ints.(:broad_sizes, [10_000, 100_000]),
       broad_matched: Keyword.get(opts, :broad_matched, 10),
       work_mem: opts[:work_mem],
+      store_timeout_ms: opts[:store_timeout_ms],
       hot_intervals_ms: ints.(:hot_intervals_ms, nil),
       contend_sizes: contend_sizes,
       contend_k: ints.(:contend_k, [2, 4, 8]),
@@ -459,7 +470,7 @@ defmodule Bench do
       password: password,
       hostname: System.get_env("DECREE_PG_HOST", "localhost"),
       port: String.to_integer(System.get_env("DECREE_PG_PORT", "5432"))
-    ]
+    ] ++ if(opts.store_timeout_ms, do: [timeout: opts.store_timeout_ms], else: [])
   end
 
   def store_config(pg, database) do
@@ -559,7 +570,48 @@ defmodule Bench do
 
   # Only what the reports read: never the command or the events.
   defp metadata_view(metadata) do
-    Map.take(metadata, [:attempts, :attempt, :reason, :bound, :decision, :error, :stream_uuids])
+    metadata
+    |> Map.take([
+      :attempts,
+      :attempt,
+      :reason,
+      :bound,
+      :decision,
+      :error,
+      :stream_uuids,
+      :incremental,
+      :incremental_attempts,
+      :incremental_fallbacks
+    ])
+    |> Map.merge(command_id(metadata))
+  end
+
+  # The dispatch a decision's span stop belongs to, so a run can attribute it.
+  defp command_id(%{execution_context: %{command: %{command_id: id}}}), do: %{command_id: id}
+  defp command_id(_metadata), do: %{}
+
+  # A dispatch's attempts, from its execute span's stop: how many, and of them how many
+  # extended a kept read (`incremental`), read in full (`full`) and kept a read but fell back
+  # (`fallbacks`). A release that does not report the last two leaves them nil, and so `full`;
+  # a dispatch that overran its timeout has no stop, so no counts.
+  def attempt_counts(stop) do
+    attempts = stop[:attempts]
+    incremental = stop[:incremental_attempts]
+
+    %{
+      attempts: attempts,
+      incremental: incremental,
+      full: if(is_integer(attempts) and is_integer(incremental), do: attempts - incremental),
+      fallbacks: stop[:incremental_fallbacks]
+    }
+  end
+
+  # The total of `key` over the counts that have it, or nil when none does.
+  def total(counts, key) do
+    case for(count <- counts, is_integer(count[key]), do: count[key]) do
+      [] -> nil
+      values -> Enum.sum(values)
+    end
   end
 
   def set_run(run), do: :ets.insert(:bench_run, {:current, run})
@@ -733,10 +785,12 @@ defmodule Bench do
       for {[:decree, :event_store, :append_to_streams, :stop], m, _} <- rows, do: us(m.duration)
 
     retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
+    stop = Enum.find_value(rows, %{}, &execute_stop/1)
 
     %{
       answer: label(answer),
       wall_us: us(wall),
+      attempt_counts: attempt_counts(stop),
       matched: read |> List.last() |> then(&(&1 && &1.matched_events)),
       read_us: read |> Enum.map(&us(&1.read_time)) |> Enum.sum(),
       fold_us: read |> Enum.map(&us(&1.fold_time)) |> Enum.sum(),
@@ -749,6 +803,9 @@ defmodule Bench do
       peak_processes_mb: mb(peak.processes)
     }
   end
+
+  defp execute_stop({[:decree, :decision, :execute, :stop], _m, meta}), do: meta
+  defp execute_stop(_row), do: nil
 
   defp mb(bytes), do: Float.round(bytes / 1_048_576, 1)
 
@@ -994,6 +1051,10 @@ defmodule Bench do
           hot_appends: written,
           answers: frequencies(Enum.map(samples, & &1.answer)),
           cycles: frequencies(Enum.map(samples, & &1.cycles)),
+          attempts: frequencies(Enum.map(samples, & &1.attempt_counts.attempts)),
+          incremental_attempts: samples |> Enum.map(& &1.attempt_counts) |> total(:incremental),
+          full_attempts: samples |> Enum.map(& &1.attempt_counts) |> total(:full),
+          fallbacks: samples |> Enum.map(& &1.attempt_counts) |> total(:fallbacks),
           retries: samples |> Enum.flat_map(& &1.retries) |> frequencies(),
           wall: latency(Enum.map(samples, & &1.wall_us)),
           append_per_cycle:
@@ -1082,7 +1143,7 @@ defmodule Bench do
 
               t0 = System.monotonic_time()
               answer = label(dispatch(command))
-              {answer, us(System.monotonic_time() - t0)}
+              {answer, us(System.monotonic_time() - t0), command.command_id}
             end
           end)
         end)
@@ -1092,21 +1153,40 @@ defmodule Bench do
       rows = take_run(run)
       reads = for {[:decree, :decision, :read], m, _} <- rows, do: m
       retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
-      oks = Enum.count(results, fn {answer, _} -> answer == "ok" end)
+      oks = Enum.count(results, fn {answer, _, _} -> answer == "ok" end)
+
+      stops =
+        for {[:decree, :decision, :execute, :stop], _m, %{command_id: id} = meta} <- rows,
+            into: %{},
+            do: {id, meta}
+
+      per_dispatch =
+        Enum.map(results, fn {answer, wall_us, id} ->
+          stops
+          |> Map.get(id, %{})
+          |> attempt_counts()
+          |> Map.merge(%{answer: answer, wall_us: wall_us})
+        end)
 
       row = %{
         size: n,
         k: k,
         dispatches: length(results),
         answers: frequencies(Enum.map(results, &elem(&1, 0))),
+        refused_too_many_attempts: Enum.count(results, &(elem(&1, 0) == "too_many_attempts")),
         reads: length(reads),
         retries: frequencies(retries),
+        attempts: total(per_dispatch, :attempts),
+        incremental_attempts: total(per_dispatch, :incremental),
+        full_attempts: total(per_dispatch, :full),
+        fallbacks: total(per_dispatch, :fallbacks),
+        per_dispatch: per_dispatch,
         wall: latency(Enum.map(results, &elem(&1, 1))),
         elapsed_ms: div(elapsed, 1_000),
         ok_per_s: Float.round(oks * 1_000_000 / max(elapsed, 1), 2)
       }
 
-      IO.puts("  contend size #{n} k #{k}: #{inspect(row)}")
+      IO.puts("  contend size #{n} k #{k}: #{inspect(Map.delete(row, :per_dispatch))}")
       row
     end
   end

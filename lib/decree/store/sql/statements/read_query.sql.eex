@@ -36,9 +36,15 @@
   `hit_tags`'s word for word, one `ix_event_tags_position` probe per tagged hit. It has no
   `hit_tags` to join: a store's facts make thousands of hits, and a join the planner takes for
   small runs as a nested loop that scans every hit's tags once per hit.
+
+  `counter` reads the deletion counter's one row inside `head`, so in the statement that reads
+  the head and under its snapshot, and puts it first in every row, ahead of the head; the host
+  takes it off before it reads the rows. An empty match is still the one `head` row, so it
+  carries the counter too. Without `counter` the text is unchanged, byte for byte.
 --%>
 WITH head AS MATERIALIZED (
-  SELECT stream_version AS position, clock_timestamp() AS read_at
+  SELECT stream_version AS position, clock_timestamp() AS read_at<%= if counter do %>,
+    (SELECT value FROM "<%= schema %>".deletion_counter) AS deletion_counter<% end %>
   FROM "<%= schema %>".streams
   WHERE stream_id = 0
 ),
@@ -174,7 +180,8 @@ matches AS (
   LEFT JOIN hit_tags ON hit_tags.position = hits.position
 )
 <% end %>SELECT
-  head.position,
+  <%= if counter do %>head.deletion_counter,
+  <% end %>head.position,
   head.read_at,
   matches.items,
   matches.command_row_found,

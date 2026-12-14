@@ -34,13 +34,17 @@ defmodule Decree.Decision.Read do
   defmodule Merged do
     @moduledoc false
 
-    # `after`, `read_at` and `command_stamps` are always the first read's: `after` is what
-    # the condition protects, and a command match the first read did not have restarts
-    # the dispatch instead of being merged. `decision`, `framework`, `command`, `index`,
+    # `after`, `read_at` and `command_stamps` are the first read's when a second read is
+    # merged: `after` is what the condition protects, and a command match the first read did
+    # not have restarts the dispatch instead of being merged. An extension (`extend/2`) is a
+    # later read of the same items past `after`, so it moves `after`, `read_at` and
+    # `deletion_counter` to its own. `decision`, `framework`, `command`, `index`,
     # `activation` and `replay` are sets of merged item indexes. `first_commands` is the first
     # read's command matches. `tags` is both reads' tags of the positions a framework item
     # matched, each read answering its own: a tag row takes no update, so where both hold a
     # position either copy will do. `keys` is the keyed items' keys, by merged item index.
+    # `deletion_counter` is the store's deletion counter as the first read answered it, nil
+    # when it read none.
     defstruct [
       :events,
       :after,
@@ -56,6 +60,7 @@ defmodule Decree.Decision.Read do
       :replay,
       :offset,
       :first_commands,
+      :deletion_counter,
       keys: %{}
     ]
   end
@@ -354,8 +359,47 @@ defmodule Decree.Decision.Read do
       offset: length(read.items),
       first_commands:
         result.matched_items |> positions_matching(command_indexes(read)) |> MapSet.new(),
+      deletion_counter: result.deletion_counter,
       keys: read.keys
     }
+  end
+
+  @doc """
+  A merged read of one read, extended by a later read of the same items in the same layout
+  from its `after + 1`: the events joined in position order, every position's items, stamps
+  and tags, and the extension's `after`, `read_at` and `deletion_counter`. The extension's
+  positions are all above the kept `after`, so no position is in both. Only for an extension
+  with no command match: `first_commands` stays the kept read's.
+  """
+  @spec extend(%Merged{}, ReadResult.t()) :: %Merged{}
+  def extend(%Merged{} = merged, %ReadResult{} = result) do
+    %Merged{
+      merged
+      | events: merged.events ++ result.events,
+        after: result.after,
+        read_at: result.read_at,
+        command_stamps: Map.merge(merged.command_stamps, result.command_stamps),
+        matched_items: Map.merge(merged.matched_items, result.matched_items),
+        tags: Map.merge(merged.tags, result.tags),
+        deletion_counter: result.deletion_counter
+    }
+  end
+
+  @doc """
+  Whether a read in `read`'s layout matched its command item anywhere.
+  """
+  @spec command_match?(%__MODULE__{}, ReadResult.t()) :: boolean()
+  def command_match?(%__MODULE__{} = read, %ReadResult{matched_items: matched_items}) do
+    positions_matching(matched_items, command_indexes(read)) != []
+  end
+
+  @doc """
+  Whether a read in `read`'s layout matched its index item anywhere: any tag index fact, an
+  enable or a disable, of any family.
+  """
+  @spec index_fact?(%__MODULE__{}, ReadResult.t()) :: boolean()
+  def index_fact?(%__MODULE__{} = read, %ReadResult{matched_items: matched_items}) do
+    positions_matching(matched_items, List.wrap(read.index_index)) != []
   end
 
   @doc """

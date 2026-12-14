@@ -455,11 +455,15 @@ defmodule Decree.Store do
   committed since. It counts the deletes these functions make, a personal-field key stream's
   hard delete among them, and nothing else: a host's own SQL on the store's tables, such as a
   repair writing tag rows or a delete of rows no query names, does not move it. Nor does a
-  delete by an instance of a release before this one, so an equal value proves nothing until
-  every instance on the store runs this release or later. Store migration 1.13.0 creates it. A delete or a reset on a store without it fails with
-  Postgres's `undefined_table` error and rolls back whole, so run the migration before any
-  instance of this release deletes. With the table but no row, a delete answers
-  `{:error, :deletion_counter_missing}` and a reset raises; neither goes uncounted.
+  delete by an instance of a release before 0.9.0, so an equal value proves nothing until
+  every instance on the store runs 0.9.0 or later. A read asks for it with
+  `c:read_query/2`'s `deletion_counter: true`, from the snapshot it reads `after` in; every
+  read of a `Decree.Decision` does, so that a retry can tell whether it may extend the read
+  it kept ("Incremental retry" in `Decree.Decision`). Store migration 1.13.0 creates it. A
+  delete or a reset on a store without it fails with Postgres's `undefined_table` error and
+  rolls back whole, so run the migration before any instance of this release deletes. With
+  the table but no row, a delete answers `{:error, :deletion_counter_missing}` and a reset
+  raises; neither goes uncounted.
 
   The increment holds the counter's row until the delete commits, so deletes serialise on it.
   Each delete takes it right after its own stream's row and before anything else: before a
@@ -492,6 +496,7 @@ defmodule Decree.Store do
           | {:command_tag, String.t()}
           | {:tag_items, [non_neg_integer()]}
           | {:position_items, [non_neg_integer()]}
+          | {:deletion_counter, boolean()}
   @type stream_query_option ::
           option
           | {:from, integer()}
@@ -686,7 +691,8 @@ defmodule Decree.Store do
         :direction,
         :from,
         :tag_items,
-        :position_items
+        :position_items,
+        :deletion_counter
       ]
       @accepted_overrides_stream_query [:direction, :from]
 
@@ -1443,6 +1449,13 @@ defmodule Decree.Store do
         match past the cut that a `position_items` item matched as if only those items had,
         since the other items' probes stop at the cut; such a read answered `count` events
         and is partial anyway. Defaults to `[]`, which answers every match with its event.
+      - `deletion_counter` `true` to read the store's deletion counter (see "Deletable
+        streams" in `Decree.Store`) in the same statement, in the part that reads the `$all`
+        head, so from the same snapshot as `after`. The result's `deletion_counter` is then
+        its `value`, also when nothing matches. A store without the counter's table, one
+        store migration 1.13.0 has not reached, fails the read with Postgres's
+        `undefined_table` error. Defaults to `false`, which reads no counter, sends the
+        statement it always sent, and answers `deletion_counter: nil`.
       - `name` the name of the event store if provided to `start_link/1`.
       - `conn` an existing Postgrex connection or transaction to read through.
       - `timeout` an optional timeout for the database query, in milliseconds.
@@ -1454,7 +1467,8 @@ defmodule Decree.Store do
   `command_tag` no item names, or `tag_items` or `position_items` that is anything but a
   list of indexes of the query's items, answers `{:error, :invalid_query}`: none of these
   sends anything to the database. An invalid
-  `direction`, `from` or `count` raises an `ArgumentError`.
+  `direction`, `from` or `count`, or a `deletion_counter` that is not a boolean, raises an
+  `ArgumentError`.
   """
   @callback read_query(items :: [Decree.Store.Query.item()], opts :: [read_query_option]) ::
               {:ok, Decree.Store.ReadResult.t()}

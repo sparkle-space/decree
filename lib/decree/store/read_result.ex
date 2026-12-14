@@ -22,6 +22,9 @@ defmodule Decree.Store.ReadResult do
       its tags sorted bytewise, from the same snapshot as the rest. It leaves out what
       `c:Decree.Store.read_tags/2` leaves out, so a position with no tag left, or one no
       `tag_items` item matched, has no entry. `%{}` when the read names no `tag_items`.
+    - `deletion_counter` - with the read's `deletion_counter: true`, the store's deletion
+      counter (see "Deletable streams" in `Decree.Store`), read in the statement that reads
+      `after`, so of the same snapshot. `nil` when the read does not ask for it.
 
   """
 
@@ -35,8 +38,17 @@ defmodule Decree.Store.ReadResult do
           read_at: DateTime.t(),
           command_stamps: %{position() => DateTime.t() | nil},
           matched_items: %{position() => [non_neg_integer()]},
-          tags: %{position() => [String.t()]}
+          tags: %{position() => [String.t()]},
+          deletion_counter: non_neg_integer() | nil
         }
 
-  defstruct [:events, :after, :read_at, :command_stamps, :matched_items, tags: %{}]
+  defstruct [
+    :events,
+    :after,
+    :read_at,
+    :command_stamps,
+    :matched_items,
+    tags: %{},
+    deletion_counter: nil
+  ]
 end

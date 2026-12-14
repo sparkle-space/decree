@@ -227,15 +227,17 @@ defmodule Decree.Store.Streams.Stream do
     {position_items, opts} = Keyword.pop(opts, :position_items, [])
     {direction, bound, opts} = pop_direction_and_bound(opts)
     {count, opts} = Keyword.pop(opts, :count)
+    {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
 
     count = validate_count(count)
+    counter = validate_deletion_counter(counter)
 
     with {:ok, query} <- Query.compile(items),
          :ok <- validate_deletable(query, opts),
          :ok <- validate_command_tag(query, command_tag),
          :ok <- validate_item_indexes(tag_items, length(items)),
          :ok <- validate_item_indexes(position_items, length(items)) do
-      opts = Keyword.put(opts, :position_items, position_items)
+      opts = Keyword.merge(opts, position_items: position_items, deletion_counter: counter)
 
       read_query_storage(conn, query, direction, bound, count, command_tag, tag_items, opts)
     end
@@ -789,6 +791,13 @@ defmodule Decree.Store.Streams.Stream do
   defp validate_count(invalid) do
     raise ArgumentError,
       message: "expected `:count` to be a non-negative integer, got: " <> inspect(invalid)
+  end
+
+  defp validate_deletion_counter(counter) when is_boolean(counter), do: counter
+
+  defp validate_deletion_counter(invalid) do
+    raise ArgumentError,
+      message: "expected `:deletion_counter` to be a boolean, got: " <> inspect(invalid)
   end
 
   # An empty page ends a stream, so a batch of nothing would end it at once.
