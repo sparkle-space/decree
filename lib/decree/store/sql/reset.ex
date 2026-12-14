@@ -23,10 +23,21 @@ defmodule Decree.Store.Sql.Reset do
   end
 
   # A reset removes every event, so it raises the deletion counter as a delete does, and never
-  # truncates it: within a store's life the counter's value never goes back.
+  # truncates it: within a store's life the counter's value never goes back. Like a delete, it
+  # fails closed: a store without the table fails with `undefined_table`, and one without the
+  # row raises `no_data_found`, so the reset rolls back whole rather than go uncounted.
   defp bump_deletion_counter do
     """
-    UPDATE deletion_counter SET value = value + 1;
+    DO $$
+    BEGIN
+      UPDATE deletion_counter SET value = value + 1;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'EventStore: the deletion counter has no row'
+          USING ERRCODE = 'no_data_found';
+      END IF;
+    END
+    $$;
     """
   end
 

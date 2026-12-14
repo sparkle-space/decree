@@ -167,7 +167,7 @@ defmodule Decree.Store.Storage.SubscriptionCheckpointHardDeleteTest do
            context do
         %{conn: observer, postgrex_config: postgrex_config} = context
 
-        # The store's own hard delete, all five statements, held open before commit.
+        # The store's own hard delete, all six statements, held open before commit.
         eraser = LockSession.start(postgrex_config)
 
         :ok =

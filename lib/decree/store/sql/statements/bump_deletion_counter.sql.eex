@@ -2,7 +2,8 @@
   Raises the deletion counter by one, in the delete's own transaction, so the counter and the
   rows the delete removed become visible together. A store without the table answers
   `undefined_table`, which fails the delete. Its row lock is held to the commit, so every
-  delete in the store serialises on it from here; no append takes it.
+  delete in the store serialises on it from here; no append takes it. The second of a hard
+  delete's six statements, and a tag deletion's second: see `DeleteStream`.
 --%>
 UPDATE "<%= schema %>".deletion_counter
 SET value = value + 1;

@@ -1,5 +1,5 @@
 <%!--
-  The last of a hard delete's five statements: see `DeleteStream.hard_delete/3`. Every
+  The last of a hard delete's six statements: see `DeleteStream.hard_delete/3`. Every
   subscription to the deleted stream goes back to 0, in place: an append to the same uuid
   creates the stream again from version 1, and a position kept from the deleted stream would
   skip the recreated events up to it (sparkle-space/sparklespace#8386). The rows are
