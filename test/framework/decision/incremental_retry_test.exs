@@ -57,6 +57,29 @@ defmodule Decree.IncrementalRetryFixtures do
     use Decree.IncrementalRetryFixtures.Deciding, max_events: 3
   end
 
+  defmodule Keyed do
+    @moduledoc false
+    defstruct [:command_id, :claim_id, :scope, script: %{}]
+  end
+
+  defmodule KeyedDecision do
+    @moduledoc false
+
+    # Folds with `evolve/3`, so its items may carry keys, with no `followup_query/3`. The state
+    # is the list of `{event, matched_keys}` folded, in order.
+    use Decree.Decision, create: false
+
+    def command_window_ms, do: 300_000
+
+    def query(command, _tag_context), do: command.script.query.(command)
+
+    def initial_state, do: []
+
+    def evolve(state, event, matched_keys), do: state ++ [{event, matched_keys}]
+
+    def decide(state, command), do: command.script.decide.(state, command)
+  end
+
   defmodule PersonalPlain do
     @moduledoc false
     defstruct [:command_id, :claim_id, :scope, script: %{}]
@@ -135,6 +158,12 @@ defmodule Decree.IncrementalRetryFixtures do
       identity: :claim_id,
       identity_prefix: "tightplain-"
     )
+
+    decide(Decree.IncrementalRetryFixtures.Keyed,
+      to: Decree.IncrementalRetryFixtures.KeyedDecision,
+      identity: :claim_id,
+      identity_prefix: "keyedplain-"
+    )
   end
 
   defmodule IncApp do
@@ -144,7 +173,7 @@ defmodule Decree.IncrementalRetryFixtures do
       otp_app: :decree,
       event_store: [
         event_store: Decree.FrameworkEventStore,
-        conditional_appends: [stream_prefixes: ["plain-", "tightplain-"]],
+        conditional_appends: [stream_prefixes: ["plain-", "tightplain-", "keyedplain-"]],
         enable_hard_deletes: true
       ],
       registry: :local
@@ -161,7 +190,7 @@ defmodule Decree.Decision.IncrementalRetryTest do
   # back by some tests, so this case is never async.
   use Decree.DecisionStoreCase
 
-  alias Decree.IncrementalRetryFixtures.{IncApp, Plain, Tight}
+  alias Decree.IncrementalRetryFixtures.{IncApp, Keyed, Plain, Tight}
   alias Decree.Store.Config
 
   @retry [:decree, :decision, :retry]
@@ -436,6 +465,101 @@ defmodule Decree.Decision.IncrementalRetryTest do
 
       assert {:error, :moved} = Task.await(task, :infinity)
       assert stored("plain-" <> command.claim_id, IncApp) == []
+    end
+
+    test "and reads in full when a key changes to one only loosely equal to it" do
+      test = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        key = if Agent.get_and_update(calls, &{&1, &1 + 1}) == 0, do: 1, else: 1.0
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope], key: key]]
+      end
+
+      decide = fn state, command ->
+        hold(test, {:deciding, state})
+        %Claimed{claim_id: command.claim_id, scope: command.scope, note: "decided"}
+      end
+
+      command = plain([decide: decide, query: query], Keyed)
+
+      claimed(command.scope, "a")
+      task = dispatch_async(command)
+
+      assert_receive {{:deciding, [{_a, [1]}]}, pid}
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert_receive {{:deciding, state}, ^pid}
+      assert Enum.map(state, fn {_event, keys} -> keys end) === [[1.0], [1.0]]
+      send(pid, :go)
+
+      assert :ok = Task.await(task, :infinity)
+      assert stop_metadata(command).incremental_fallbacks == 1
+    end
+
+    test "and an extended attempt's `read_time` leaves `query/2` out" do
+      test = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        if Agent.get_and_update(calls, &{&1, &1 + 1}) > 0, do: Process.sleep(100)
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
+      end
+
+      command = plain(decide: holding_decide(test), query: query)
+
+      claimed(command.scope, "a")
+      task = dispatch_async(command)
+
+      assert_receive {{:deciding, _state}, pid}
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert_receive {{:deciding, _state}, ^pid}
+      send(pid, :go)
+      assert :ok = Task.await(task, :infinity)
+
+      assert_received {:telemetry, @read, %{read_time: read_time},
+                       %{attempt: 2, incremental: true}}
+
+      assert read_time < System.convert_time_unit(100, :millisecond, :native)
+    end
+
+    test "and a fallback's `read_time` holds `query/2`" do
+      test = self()
+      other = scope()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      query = fn command ->
+        scope =
+          if Agent.get_and_update(calls, &{&1, &1 + 1}) == 0 do
+            command.scope
+          else
+            Process.sleep(100)
+            other
+          end
+
+        [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> scope]]]
+      end
+
+      command = plain(decide: holding_decide(test), query: query)
+
+      claimed(command.scope, "a")
+      task = dispatch_async(command)
+
+      assert_receive {{:deciding, _state}, pid}
+      claimed(command.scope, "rival")
+      send(pid, :go)
+
+      assert_receive {{:deciding, _state}, ^pid}
+      send(pid, :go)
+      assert :ok = Task.await(task, :infinity)
+
+      assert_received {:telemetry, @read, %{read_time: read_time},
+                       %{attempt: 2, incremental: false}}
+
+      assert read_time >= System.convert_time_unit(100, :millisecond, :native)
     end
   end
 
