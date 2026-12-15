@@ -161,6 +161,10 @@ defmodule Decree.Decision.Rule do
   once. An aggregate stopped under a dispatch restarts the dispatch, bounded by `retry_attempts`
   as it is on any route, and the condition's budget starts again.
 
+  Neither a condition nor an expected version can tell that a restore replaced the events at
+  or below what it read, so stop the application before a restore: see "Restoring a store" in
+  `Decree.Store`.
+
   ## Bounds
 
       use Decree.Decision.Rule, max_items: 8

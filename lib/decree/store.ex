@@ -283,6 +283,9 @@ defmodule Decree.Store do
   condition is an answer and is not retried. A `deadlock_detected` retry evaluates the
   condition again, with the same `after`.
 
+  A condition sees nothing at or below its `after`, so a restore between the read and the
+  append can let it pass on another history: see "Restoring a store".
+
   **Nothing else writes to a declared prefix.** A stream starting with a prefix of
   `conditional_appends` holds what a condition let through, and only that. A plain
   `c:append_to_stream/4` or `c:append_to_streams/2` to one answers
@@ -456,14 +459,15 @@ defmodule Decree.Store do
   hard delete among them, and nothing else: a host's own SQL on the store's tables, such as a
   repair writing tag rows or a delete of rows no query names, does not move it. Nor does a
   delete by an instance of a release before 0.9.0, so an equal value proves nothing until
-  every instance on the store runs 0.9.0 or later. A read asks for it with
-  `c:read_query/2`'s `deletion_counter: true`, from the snapshot it reads `after` in; every
-  read of a `Decree.Decision` does, so that a retry can tell whether it may extend the read
-  it kept ("Incremental retry" in `Decree.Decision`). Store migration 1.13.0 creates it. A
-  delete or a reset on a store without it fails with Postgres's `undefined_table` error and
-  rolls back whole, so run the migration before any instance of this release deletes. With
-  the table but no row, a delete answers `{:error, :deletion_counter_missing}` and a reset
-  raises; neither goes uncounted.
+  every instance on the store runs 0.9.0 or later. A restore brings the value back from its
+  copy, so an equal value proves nothing across one either (see "Restoring a store"). A read
+  asks for it with `c:read_query/2`'s `deletion_counter: true`, from the snapshot it reads
+  `after` in; every read of a `Decree.Decision` does, so that a retry can tell whether it may
+  extend the read it kept ("Incremental retry" in `Decree.Decision`). Store migration 1.13.0
+  creates it. A delete or a reset on a store without it fails with Postgres's `undefined_table`
+  error and rolls back whole, so run the migration before any instance of this release
+  deletes. With the table but no row, a delete answers `{:error, :deletion_counter_missing}`
+  and a reset raises; neither goes uncounted.
 
   The increment holds the counter's row until the delete commits, so deletes serialise on it.
   Each delete takes it right after its own stream's row and before anything else: before a
@@ -473,6 +477,38 @@ defmodule Decree.Store do
   `$all`, a second stream's row) waits on the counter holding them too, and can deadlock
   with another delete: the victim rolls back whole, answers the raw `deadlock_detected` error
   and can be retried.
+
+  ## Restoring a store
+
+  **Stop every application instance that dispatches to a store before restoring it, and start
+  them again only once the restore is complete.** No read taken before a restore may be
+  appended on after it.
+
+  Every conditional append checks only the events past the position its caller read, never
+  those at or below it: a `condition:` checks for a match past its `after`, and an
+  `expected_version` checks only the stream's version. A restore replaces the store's events
+  with a copy's, so an append whose read predates the restore can pass on a store whose
+  history up to that position is not the one it read. It then writes a decision taken on
+  events the store no longer holds, and nothing answers an error. A copy restored at the same
+  head as the read is the plain case. This bounds every conditional append decree makes:
+
+    - a `Decree.Decision`'s append under its condition;
+    - a `Decree.Decision.Rule`'s condition;
+    - an aggregate's expected version. An aggregate's process keeps its state between
+      commands and appends at the version it last read, so its read can be much older than
+      the command (see `Decree.Aggregates.Aggregate`). Holding back commands while its
+      process lives is not enough;
+    - an incremental retry's extension of a kept read ("Incremental retry" in
+      `Decree.Decision`). The deletion counter comes back with the copy, so its value can
+      equal the one the kept read saw.
+
+  Stopping the instances ends every dispatch in flight, every read a retry keeps and every
+  aggregate's state, so none of them outlives the restore. This holds for any restore that
+  replaces the store's events. A logical restore (`pg_restore`, or `psql` with a plain dump)
+  runs over its own connection and ends none of the application's, so nothing interrupts the
+  application at all. A restore that restarts the server ends the application's connections
+  but not its processes: they keep what they read, and the pool opens new connections for
+  them.
 
   """
 

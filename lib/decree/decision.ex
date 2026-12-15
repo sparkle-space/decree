@@ -542,6 +542,10 @@ defmodule Decree.Decision do
   any attempt. On an attempt that extends the kept read, the kept events are not read, upcast
   or deserialized again.
 
+  A restore can bring back an equal counter over another history, so no dispatch may run
+  across one: see "Restoring a store" in `Decree.Store`. That holds for a first attempt too,
+  whose condition checks nothing at or below its `after`.
+
   Each read of a decision reads the deletion counter, so the store needs store migration
   1.13.0, and every instance on the store must run a release that raises the counter (0.9.0
   or later) before any instance runs one with the incremental retry: a delete made by an

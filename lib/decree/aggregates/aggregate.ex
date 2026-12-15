@@ -64,6 +64,10 @@ defmodule Decree.Aggregates.Aggregate do
   run indefinitely once started. Its lifespan may be controlled by using the
   `Decree.Aggregates.AggregateLifespan` behaviour.
 
+  A running aggregate appends at the version of the state it holds, so a process that lives
+  through a restore of the store can append on a history the store no longer holds. Stop the
+  application before a restore: see "Restoring a store" in `Decree.Store`.
+
   ## Snapshotting
 
   By default snapshots are *not* taken for an aggregate. An aggregate declares them on its
