@@ -135,6 +135,36 @@ defmodule Decree.Store.Storage.QueryPlanTest do
       end
     end
 
+    # The narrow fetch, a decision's read when its upcaster types are known: the same per-hit
+    # probes, with and without the stream, in both forms.
+    for {positions, facts} <- [{400, 8}, {2_000, 8}, {13_700, 8}, {13_700, 2_000}],
+        narrow <- [:with_stream, :without_stream] do
+      @tag positions: positions, facts: facts, narrow: narrow
+      test "probes per hit for a narrow read #{narrow} at #{positions} events, #{facts} facts",
+           context do
+        {items, command_tag, tag_items} = small_store_read(:decision)
+        position_items = [length(items) - 1]
+
+        for positioned <- [[], position_items] do
+          plan =
+            explain(context, items, :forward, command_tag, tag_items, positioned, false, {
+              context.narrow,
+              ["Registered"]
+            })
+
+          assert_no_seq_scan(plan, ["stream_events", "events", "event_tags", "event_types"])
+
+          if positioned == [] do
+            assert_fetch_probe(plan)
+          else
+            assert_fetch_probe(plan, :outside_subplans)
+            assert_bare_check(plan)
+            assert_hit_tags_joined_once(plan)
+          end
+        end
+      end
+    end
+
     @tag positions: 4_000, facts: 2_000
     test "reads every one of 2,000 facts by position, with their tags", context do
       %{plan_conn: conn, schema: schema} = context
@@ -493,15 +523,22 @@ defmodule Decree.Store.Storage.QueryPlanTest do
          command_tag,
          tag_items,
          positioned \\ [],
-         counter \\ false
+         counter \\ false,
+         narrow \\ nil
        ) do
     %{plan_conn: conn, schema: schema} = context
 
     %Query{} = query = compile(items)
 
+    {fetch, wide_types} =
+      case narrow do
+        nil -> {nil, []}
+        {fetch, wide_types} -> {fetch, [wide_types]}
+      end
+
     statement =
       schema
-      |> Reader.Query.read_query_statement(direction, positioned != [], counter)
+      |> Reader.Query.read_query_statement(direction, positioned != [], counter, fetch)
       |> IO.iodata_to_binary()
 
     bound = if direction == :forward, do: 0, else: 9_223_372_036_854_775_807
@@ -521,6 +558,7 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     ]
 
     params = if positioned == [], do: params, else: params ++ [positioned]
+    params = params ++ wide_types
 
     %Postgrex.Result{rows: [[[%{"Plan" => plan}]]]} =
       Postgrex.query!(conn, "EXPLAIN (FORMAT JSON) " <> statement, params)

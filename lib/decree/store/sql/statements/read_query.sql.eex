@@ -41,6 +41,17 @@
   the head and under its snapshot, and puts it first in every row, ahead of the head; the host
   takes it off before it reads the rows. An empty match is still the one `head` row, so it
   carries the counter too. Without `counter` the text is unchanged, byte for byte.
+
+  `narrow` renders the narrow fetch, in both forms; without it the text is unchanged, byte for
+  byte. `wide` is then the wide types, a `text[]`: `$12` in the plain form and `$13` in the
+  positioned one. A row whose `event_type` is one of them is fetched as without `narrow`. Of
+  any other row the fetch answers the event's id, type and data, and `NULL` in its stream
+  version, correlation and causation ids, metadata and `created_at`, so every row keeps its
+  shape and its columns' names. With `narrow` `:with_stream` every row has its stream's uuid,
+  by the released join to `streams`. With `:without_stream` a row of another type has none:
+  the join to `streams` is a left join that matches a wide row only, and the inner join's
+  check moves to the join to `events`, a non-`NULL` `original_stream_id`, which references
+  `streams`, so the fetch drops exactly the hits the released one drops.
 --%>
 WITH head AS MATERIALIZED (
   SELECT stream_version AS position, clock_timestamp() AS read_at<%= if counter do %>,
@@ -91,12 +102,28 @@ matches AS (
     SELECT hits.position, hits.items, f.*
     FROM hits
     CROSS JOIN LATERAL (
-      SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
+<%= if narrow do %>      SELECT e.event_id, s.stream_uuid,
+        CASE WHEN e.event_type = ANY(<%= wide %>) THEN se.original_stream_version END
+          AS original_stream_version,
+        e.event_type,
+        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.correlation_id END AS correlation_id,
+        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.causation_id END AS causation_id,
+        e.data,
+        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.metadata END AS metadata,
+        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.created_at END AS created_at
+      FROM "<%= schema %>".stream_events se
+<%= if narrow == :with_stream do %>      INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
+      INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
+<% else %>      INNER JOIN "<%= schema %>".events e
+        ON e.event_id = se.event_id AND se.original_stream_id IS NOT NULL
+      LEFT JOIN "<%= schema %>".streams s
+        ON s.stream_id = se.original_stream_id AND e.event_type = ANY(<%= wide %>)
+<% end %><% else %>      SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
         e.correlation_id, e.causation_id, e.data, e.metadata, e.created_at
       FROM "<%= schema %>".stream_events se
       INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
       INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-      WHERE se.stream_id = 0 AND se.stream_version = hits.position
+<% end %>      WHERE se.stream_id = 0 AND se.stream_version = hits.position
       OFFSET 0
     ) AS f
     WHERE NOT hits.bare
@@ -163,12 +190,28 @@ matches AS (
     f.created_at
   FROM hits
   CROSS JOIN LATERAL (
-    SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
+<%= if narrow do %>    SELECT e.event_id, s.stream_uuid,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN se.original_stream_version END
+        AS original_stream_version,
+      e.event_type,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.correlation_id END AS correlation_id,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.causation_id END AS causation_id,
+      e.data,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.metadata END AS metadata,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.created_at END AS created_at
+    FROM "<%= schema %>".stream_events se
+<%= if narrow == :with_stream do %>    INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
+    INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
+<% else %>    INNER JOIN "<%= schema %>".events e
+      ON e.event_id = se.event_id AND se.original_stream_id IS NOT NULL
+    LEFT JOIN "<%= schema %>".streams s
+      ON s.stream_id = se.original_stream_id AND e.event_type = ANY(<%= wide %>)
+<% end %><% else %>    SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
       e.correlation_id, e.causation_id, e.data, e.metadata, e.created_at
     FROM "<%= schema %>".stream_events se
     INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
     INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-    WHERE se.stream_id = 0 AND se.stream_version = hits.position
+<% end %>    WHERE se.stream_id = 0 AND se.stream_version = hits.position
     OFFSET 0
   ) AS f
   LEFT JOIN LATERAL (

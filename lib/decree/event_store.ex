@@ -136,22 +136,136 @@ defmodule Decree.EventStore do
   the caller as it was raised, and no telemetry event holds it. The span never fires its
   exception event. A failure inside it stops it with `error` in the stop metadata, the kind
   alone: `:error`, `:exit` or `:throw`. A read that answered stops with no `error`.
+
+  It takes no `narrow:`: every event is fetched in full, so an upcaster receives every key
+  `Decree.Event.Upcaster` documents. `narrow:` in `opts` raises an `ArgumentError`, before any
+  statement.
   """
   def read_query(application, items, opts \\ []) do
+    refuse_narrow(opts)
+
+    query_read(application, items, opts)
+  end
+
+  @doc false
+  # A decision's or rule's read: `read_query/3`, with `narrow` from `narrow_option/1` passed to
+  # the store as `narrow:` when it is not nil. The span, the mapping and the upcast are
+  # `read_query/3`'s.
+  #
+  # The wide types are stored types, but an upcaster dispatches on the decoded event, which a
+  # `Decree.Serialization.JsonDecoder` implementation can make a struct of another module. When
+  # an event fetched narrow decodes to a struct with an upcaster other than `Any`, the answer is
+  # dropped whole and the read done again without `narrow:`, so every upcaster still receives
+  # every key `Decree.Event.Upcaster` documents. The two answers never mix: the one upcast is
+  # one statement's, from one snapshot. The read done again is a second
+  # `[:decree, :event_store, :read_query]` span; the first stops with no `error`, its answer
+  # dropped, and a decision's `read_time` covers both statements.
+  #
+  # `narrow:` is internal to decree's own store: it is sent only to a store module made with
+  # `use Decree.Store`, which exports `__narrow_read__/0`. Any other store module is sent the
+  # released read, with no option it does not document, and is read in full, as before.
+  def read_query_narrow(application, items, opts, narrow) do
+    refuse_narrow(opts)
+
+    if is_nil(narrow) or not narrow_store?(application),
+      do: query_read(application, items, opts),
+      else: narrow_read(application, items, opts, narrow)
+  end
+
+  defp narrow_store?(application) do
+    {event_store, _name} = store(application)
+
+    Code.ensure_loaded?(event_store) and function_exported?(event_store, :__narrow_read__, 0)
+  end
+
+  defp narrow_read(application, items, opts, narrow) do
+    read =
+      case mapped_read(application, items, opts ++ [narrow: narrow]) do
+        {:ok, %ReadResult{events: events}} = read ->
+          if narrow_upcast?(events, Keyword.fetch!(narrow, :wide_types)),
+            do: mapped_read(application, items, opts),
+            else: read
+
+        other ->
+          other
+      end
+
+    upcast_read(read, application)
+  end
+
+  # Whether an event fetched narrow, one whose stored type is not wide, decodes to a struct
+  # with an upcaster other than `Any`: one `impl_for/1` per such event.
+  defp narrow_upcast?(events, wide_types) do
+    wide = MapSet.new(wide_types)
+
+    Enum.any?(events, fn %RecordedEvent{event_type: type, data: data} ->
+      not MapSet.member?(wide, type) and
+        Decree.Event.Upcaster.impl_for(data) != Decree.Event.Upcaster.Any
+    end)
+  end
+
+  defp refuse_narrow(opts) do
+    if Keyword.has_key?(opts, :narrow) do
+      raise ArgumentError,
+        message: "Decree.EventStore.read_query/3 takes no `:narrow`: every event is read in full"
+    end
+  end
+
+  @doc false
+  # The store's `narrow:` for a decision's or rule's read, or nil to fetch it in full. An
+  # event's row is fetched in full when its stored type has an upcaster other than `Any`, so
+  # every upcaster receives every key `Decree.Event.Upcaster` documents. `stream?` fetches every
+  # row's stream, for a fold that decrypts.
+  @spec narrow_option(boolean()) :: [stream: boolean(), wide_types: [String.t()]] | nil
+  def narrow_option(stream?) do
+    narrow_option(
+      Decree.Event.Upcaster.__protocol__(:impls),
+      TypeProvider.type_provider(),
+      stream?
+    )
+  end
+
+  @doc false
+  # The same from `impls`, what `Decree.Event.Upcaster.__protocol__(:impls)` answers, and the
+  # type provider. Nil unless the list of wide types is exact: the protocol is consolidated, the
+  # type provider stores one type per module, and every implementation but `Any` is a struct
+  # module that loads. An implementation whose stored type is not known is never skipped,
+  # since its events would be fetched narrow.
+  @spec narrow_option(:not_consolidated | {:consolidated, [module()]}, module(), boolean()) ::
+          [stream: boolean(), wide_types: [String.t()]] | nil
+  def narrow_option({:consolidated, impls}, Decree.Serialization.ModuleNameTypeProvider, stream?)
+      when is_boolean(stream?) do
+    case upcaster_stored_types(impls) do
+      {types, true} -> [stream: stream?, wide_types: types |> Enum.uniq() |> Enum.sort()]
+      {_types, false} -> nil
+    end
+  end
+
+  def narrow_option(_impls, _type_provider, _stream?), do: nil
+
+  defp query_read(application, items, opts) do
+    application
+    |> mapped_read(items, opts)
+    |> upcast_read(application)
+  end
+
+  # The store's answer in its span, its events mapped, not yet upcast.
+  defp mapped_read(application, items, opts) do
     meta = %{application: application, items: items, opts: opts}
 
-    read =
-      contained_span(:read_query, meta, fn ->
-        {event_store, name} = store(application)
+    contained_span(:read_query, meta, fn ->
+      {event_store, name} = store(application)
 
-        with {:ok, %ReadResult{events: events} = result} <-
-               event_store.read_query(items, with_name(opts, name)) do
-          {:ok, %ReadResult{result | events: Enum.map(events, &from_recorded_event/1)}}
-        end
-      end)
+      with {:ok, %ReadResult{events: events} = result} <-
+             event_store.read_query(items, with_name(opts, name)) do
+        {:ok, %ReadResult{result | events: Enum.map(events, &from_recorded_event/1)}}
+      end
+    end)
+  end
 
-    # Not in the span: an upcaster's failure can hold the stored event it failed on, and it
-    # reaches the caller as it was raised.
+  # Not in the span: an upcaster's failure can hold the stored event it failed on, and it
+  # reaches the caller as it was raised.
+  defp upcast_read(read, application) do
     with {:ok, %ReadResult{events: events} = result} <- read do
       upcast_opts = [additional_metadata: %{application: application}]
 
@@ -408,7 +522,10 @@ defmodule Decree.EventStore do
          :ok <- module_name_type_provider() do
       case Decree.Event.Upcaster.__protocol__(:impls) do
         {:consolidated, impls} ->
-          {:ok, Enum.uniq(types ++ upcaster_types(impls))}
+          # A query subscription skips an implementation that is not a loadable struct module.
+          {upcaster_types, _all_structs?} = upcaster_stored_types(impls)
+
+          {:ok, Enum.uniq(types ++ upcaster_types)}
 
         :not_consolidated ->
           Logger.warning(
@@ -457,14 +574,25 @@ defmodule Decree.EventStore do
       else: {:error, :unsupported_type_provider}
   end
 
-  # The stored type of each upcaster implemented for a struct. Protocol dispatch is by the
-  # stored struct, so a type-changing upcaster's source is one of these.
-  defp upcaster_types(impls) do
-    for module <- impls,
-        module != Any,
-        Code.ensure_loaded?(module),
-        function_exported?(module, :__struct__, 0),
-        do: TypeProvider.to_string(module.__struct__())
+  # The stored type of each upcaster implemented for a struct, in `impls`' order, and whether
+  # every implementation but `Any` is a struct module that loads. Protocol dispatch is by the
+  # stored struct, so a type-changing upcaster's source is one of these. Both callers require
+  # `Decree.Serialization.ModuleNameTypeProvider`, so a module's stored type is its name. A
+  # query subscription takes the types and skips an implementation that is not a loadable
+  # struct; `narrow_option/3` fetches every event in full when there is one.
+  defp upcaster_stored_types(impls) do
+    {types, all_structs?} =
+      impls
+      |> Enum.reject(&(&1 == Any))
+      |> Enum.reduce({[], true}, fn module, {types, all_structs?} ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0),
+          do:
+            {[Decree.Serialization.ModuleNameTypeProvider.to_string(module.__struct__()) | types],
+             all_structs?},
+          else: {types, false}
+      end)
+
+    {Enum.reverse(types), all_structs?}
   end
 
   @doc """

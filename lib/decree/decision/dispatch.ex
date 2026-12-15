@@ -46,6 +46,9 @@ defmodule Decree.Decision.Dispatch do
     :scope,
     :bounds,
     :fold,
+    # The store's `narrow:` for every read of this dispatch, or nil to read in full: taken once,
+    # with `fold`, from the consolidated upcaster protocol (`narrow/1`).
+    :narrow,
     # A rule's condition, once its reads have answered.
     :condition,
     # On a read in an aggregate's process, the aggregate's module, and its command window's
@@ -143,7 +146,8 @@ defmodule Decree.Decision.Dispatch do
        bounds: rule.__rule__(),
        fold: PersonalFields.fold_events(rule),
        attempt: context.attempt
-     }}
+     }
+     |> narrow()}
   end
 
   # A backstop for a call that bypassed the router: its middleware has already answered a bad
@@ -170,7 +174,8 @@ defmodule Decree.Decision.Dispatch do
          bounds: window_bounds(aggregate, rule),
          fold: rule && PersonalFields.fold_events(rule),
          attempt: context.attempt
-       }}
+       }
+       |> narrow()}
     end
   end
 
@@ -388,7 +393,7 @@ defmodule Decree.Decision.Dispatch do
 
         with {:ok, scope_tags} <- scope_tags(dispatch) do
           {:ok,
-           %__MODULE__{
+           narrow(%__MODULE__{
              dispatch
              | tag_context: %TagContext{metadata: context.metadata, command: command},
                command_tag: command_tag,
@@ -397,7 +402,7 @@ defmodule Decree.Decision.Dispatch do
                scope: Enum.uniq([stream_tag | scope_tags]),
                bounds: dispatch.decision.__decision__(),
                fold: PersonalFields.fold_events(dispatch.decision)
-           }}
+           })}
         end
     end
   end
@@ -621,13 +626,18 @@ defmodule Decree.Decision.Dispatch do
   defp extension_query(%__MODULE__{} = dispatch, %Read{items: items} = read, %Merged{} = kept) do
     %__MODULE__{application: application, bounds: bounds, command_tag: command_tag} = dispatch
 
-    EventStore.read_query(application, items,
-      from: kept.after + 1,
-      count: bounds.max_events + 1 - Read.matched_count(kept),
-      command_tag: command_tag,
-      tag_items: read.framework_indexes,
-      position_items: List.wrap(read.index_index),
-      deletion_counter: true
+    EventStore.read_query_narrow(
+      application,
+      items,
+      [
+        from: kept.after + 1,
+        count: bounds.max_events + 1 - Read.matched_count(kept),
+        command_tag: command_tag,
+        tag_items: read.framework_indexes,
+        position_items: List.wrap(read.index_index),
+        deletion_counter: true
+      ],
+      dispatch.narrow
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
@@ -788,10 +798,15 @@ defmodule Decree.Decision.Dispatch do
   defp read_query(%__MODULE__{command_tag: nil} = dispatch, %Read{items: items} = read) do
     %__MODULE__{application: application, bounds: bounds} = dispatch
 
-    EventStore.read_query(application, items,
-      count: bounds.max_events + 1,
-      tag_items: read.framework_indexes,
-      position_items: List.wrap(read.index_index)
+    EventStore.read_query_narrow(
+      application,
+      items,
+      [
+        count: bounds.max_events + 1,
+        tag_items: read.framework_indexes,
+        position_items: List.wrap(read.index_index)
+      ],
+      dispatch.narrow
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
@@ -800,7 +815,7 @@ defmodule Decree.Decision.Dispatch do
   defp read_query(%__MODULE__{} = dispatch, %Read{items: items} = read) do
     %__MODULE__{application: application, bounds: bounds, command_tag: command_tag} = dispatch
 
-    EventStore.read_query(
+    EventStore.read_query_narrow(
       application,
       items,
       [
@@ -808,10 +823,20 @@ defmodule Decree.Decision.Dispatch do
         command_tag: command_tag,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ deletion_counter(dispatch)
+      ] ++ deletion_counter(dispatch),
+      dispatch.narrow
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
+  end
+
+  # Every read of a dispatch, the second and an extension included, fetches each matched event
+  # as the steps use it: its position, type and data, and its stream for a fold that decrypts,
+  # since a personal field's location names the stream (`PersonalFields.decrypt_fold_event/3`).
+  # An event whose type has an upcaster is fetched in full, for the upcaster. `fold` is nil for
+  # a dispatch that decrypts nothing, and `[]` for one that lists no event.
+  defp narrow(%__MODULE__{fold: fold} = dispatch) do
+    %__MODULE__{dispatch | narrow: EventStore.narrow_option(match?([_ | _], fold))}
   end
 
   # A decision's read answers the deletion counter, so that a retry can tell whether a deletion

@@ -203,6 +203,13 @@ defmodule Decree.Decision do
   between the two reads included, fails the append if it matches, and any index fact does,
   whatever family it names.
 
+  A read fetches of each matched event what the steps use: its type and data, and its stream
+  when the decision lists events to decrypt. An event whose stored type implements
+  `Decree.Event.Upcaster` is fetched in full, so its upcaster receives every key that protocol
+  documents; the metadata, the stream version, the ids and `created_at` of any other event are
+  not fetched. The read takes those types from the consolidated protocol, with the default type
+  provider; otherwise every event is fetched in full.
+
   ## What decide answers
 
     - an event or a list of events, appended to the route's stream.
@@ -578,7 +585,9 @@ defmodule Decree.Decision do
       once, command matches included, because a read returning `count` events cannot be told
       from one that was cut. A fact only the index item matched is a position, not an event,
       so it is not counted, and the read answers every one (see "Index facts"). 10,000 is
-      the size measured: on the host measured, a dispatch reading 10,000 matched events took
+      the size measured: on the host measured, with every matched event's row read in full
+      (as before a decision's read left out the columns its steps do not use), a dispatch
+      reading 10,000 matched events took
       about a quarter of a second with its fold, and one refused at the bound, which reads
       10,001, about the same, inside the router's default dispatch timeout of 5,000 ms; at
       100,000 a dispatch took seconds and came within reach of that timeout. The events
@@ -616,13 +625,17 @@ defmodule Decree.Decision do
       state is on none of these.
     - `[:decree, :event_store, :read_query]`, a span per read, covering the store's answer,
       its deserializing and mapping included, and not the upcast, which runs after it stops.
+      A read whose event, fetched without its metadata, decodes to a struct with an upcaster
+      is sent again in full: two spans, the first stopping with no `error` and its answer
+      dropped.
       Its exception event never fires: a failure inside it stops it with `error` in the stop
       metadata, the kind alone (`:error`, `:exit` or `:throw`), and is raised again after. A
       read that answered stops with no `error`. Either failure reaches the span above as
       "Answers" says.
     - `[:decree, :decision, :read]`, once per completed read cycle, one refused on
       `max_events` included, and none for one refused at step 3. Measurements `items`, `probes`, `matched_events`, `read_time`
-      and `fold_time`, the last two in native units, `fold_time` 0 when refused.
+      and `fold_time`, the last two in native units, `fold_time` 0 when refused. A read sent
+      again in full (above) is in its `read_time` with the first.
       `matched_events` is what `max_events` counts, so no fact only the index item matched.
       Metadata `application`, `decision`, `attempt` and `incremental`, `true` on an attempt
       that extended a kept read and `false` on every other. On such an attempt

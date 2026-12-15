@@ -732,15 +732,29 @@ defmodule Decree.Store do
         :from,
         :tag_items,
         :position_items,
-        :deletion_counter
+        :deletion_counter,
+        :narrow
       ]
       @accepted_overrides_stream_query [:direction, :from]
+
+      # `narrow:` is internal, and not part of `c:Decree.Store.read_query/2`'s contract or of
+      # `t:read_query_option/0`: `Decree.EventStore.read_query_narrow/4` sends it for a
+      # decision's or rule's read, and it may change. It is sent only to a store module made
+      # with `use Decree.Store`, which `__narrow_read__/0` marks; any other store module is
+      # read in full, as before. It is taken from the call's own options only, never from the
+      # store's configuration, so a read that names none is in full.
+      @doc false
+      def __narrow_read__, do: true
 
       def read_query(items, opts \\ []) do
         overrides = Keyword.take(opts, @accepted_overrides_read_query)
         {conn, opts} = parse_opts(opts)
 
-        opts = opts |> Keyword.merge(overrides) |> Keyword.put_new(:count, @default_count)
+        opts =
+          opts
+          |> Keyword.delete(:narrow)
+          |> Keyword.merge(overrides)
+          |> Keyword.put_new(:count, @default_count)
 
         Stream.read_query(conn, items, opts)
       end

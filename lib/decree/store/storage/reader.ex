@@ -41,7 +41,9 @@ defmodule Decree.Store.Storage.Reader do
   Read the events matching a compiled query, with the `$all` head of the same snapshot, and
   the tags of the matches any of `tag_items` matched. A match only `opts`' `position_items`
   matched comes with no event. With `opts`' `deletion_counter: true`, the deletion counter of
-  the same snapshot too.
+  the same snapshot too. With `opts`' `narrow: {stream?, wide_types}`, an event of a type not
+  in `wide_types` comes with its id, type and data, its stream's uuid only when `stream?`, and
+  nil in every other field.
   """
   def read_query(conn, query, direction, bound, count, command_tag, tag_items, opts) do
     {correlation_id_type, opts} = Keyword.pop(opts, :correlation_id_type, "uuid")
@@ -218,6 +220,8 @@ defmodule Decree.Store.Storage.Reader do
     defp decode_id(value, "uuid"), do: UUID.binary_to_string!(value)
     defp decode_id(value, "text"), do: value
 
+    # A narrow row of `read_query` answers no `created_at`. Every stored event has one.
+    defp from_timestamp(nil), do: nil
     defp from_timestamp(%DateTime{} = timestamp), do: timestamp
 
     defp from_timestamp(%NaiveDateTime{} = timestamp) do
@@ -268,6 +272,7 @@ defmodule Decree.Store.Storage.Reader do
       {schema, opts} = Keyword.pop(opts, :schema)
       {position_items, opts} = Keyword.pop(opts, :position_items, [])
       {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
+      {narrow, opts} = Keyword.pop(opts, :narrow)
 
       deletable = Keyword.get(opts, :deletable, [])
       tag_kinds = Keyword.get(deletable, :tag_kinds, [])
@@ -295,22 +300,39 @@ defmodule Decree.Store.Storage.Reader do
         event_types
       ]
 
+      {fetch, wide_types} = narrow_fetch(narrow)
+
       case position_items do
         [] ->
-          do_query(conn, read_query_statement(schema, direction, false, counter), params, opts)
+          statement = read_query_statement(schema, direction, false, counter, fetch)
+
+          do_query(conn, statement, params ++ wide_types, opts)
 
         _items ->
-          statement = read_query_statement(schema, direction, true, counter)
+          statement = read_query_statement(schema, direction, true, counter, fetch)
 
-          do_query(conn, statement, params ++ [position_items], opts)
+          do_query(conn, statement, params ++ [position_items] ++ wide_types, opts)
       end
     end
+
+    # The fetch `narrow:` renders, and its wide types as the statement's last parameter.
+    defp narrow_fetch(nil), do: {nil, []}
+    defp narrow_fetch({true, wide_types}), do: {:with_stream, [wide_types]}
+    defp narrow_fetch({false, wide_types}), do: {:without_stream, [wide_types]}
 
     # `positioned` renders the `position_items` form, with them as `$12`. With none the text is
     # the plain read's, so a read naming none plans as it always did. `counter` reads the
     # deletion counter in `head` and puts it first in every row. Without it the text is the
-    # plain read's, byte for byte.
-    def read_query_statement(schema, direction, positioned \\ false, counter \\ false) do
+    # plain read's, byte for byte. `narrow`, `:with_stream` or `:without_stream`, renders the
+    # narrow fetch, its wide types the parameter after the others: `$12` plain, `$13`
+    # positioned. With it nil the text is the released one, byte for byte.
+    def read_query_statement(
+          schema,
+          direction,
+          positioned \\ false,
+          counter \\ false,
+          narrow \\ nil
+        ) do
       {op, order} = bound_and_order(direction)
 
       positions =
@@ -327,7 +349,9 @@ defmodule Decree.Store.Storage.Reader do
           order
         )
 
-      Statements.read_query(schema, positions, order, positioned, counter)
+      wide = if positioned, do: "$13::text[]", else: "$12::text[]"
+
+      Statements.read_query(schema, positions, order, positioned, counter, narrow, wide)
     end
 
     # `LIMIT NULL` is `LIMIT ALL`: a position item's probe is never cut.

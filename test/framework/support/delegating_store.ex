@@ -6,7 +6,8 @@ defmodule Decree.DelegatingStore do
   # `use` it and override that callback. Every other `Decree.Store` callback delegates as it
   # stands. The store process is the framework store's, started under the name the
   # application's event store config gives it, or this module's own, the name such a config
-  # falls back to, so every call reaches it.
+  # falls back to, so every call reaches it. It delegates `__narrow_read__/0` too, so a
+  # decision's or rule's read through it is narrow as through the framework store.
 
   @store Decree.FrameworkEventStore
 
@@ -37,6 +38,8 @@ defmodule Decree.DelegatingStore do
       @impl Decree.Store
       def start_link(opts),
         do: unquote(store).start_link(Keyword.put_new(opts, :name, __MODULE__))
+
+      def __narrow_read__, do: unquote(store).__narrow_read__()
 
       unquote_splicing(delegations)
 
