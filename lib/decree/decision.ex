@@ -588,8 +588,8 @@ defmodule Decree.Decision do
 
   Where something fails, the attempt answers the first failure it meets, in its own order:
   `max_events` and step 3's index and activation checks on the positions, then
-  `c:initial_state/0`, then page by page each event's read, decoding and upcasting and the
-  page's fold. A whole read meets them in another order: it reads, decodes and upcasts every
+  `c:initial_state/0`, then page by page the page's read and decoding, then its upcasting,
+  then its fold. A whole read meets them in another order: it reads, decodes and upcasts every
   event it reads, up to `max_events + 1`, before those checks, and folds only after them. So
   where more than one thing would fail (a matched event of a type this release does not know,
   a body that does not decode, a raise in a callback, one of those refusals), a paged attempt
