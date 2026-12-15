@@ -559,7 +559,7 @@ defmodule Bench do
       contend_sizes: contend_sizes,
       contend_k: ints.(:contend_k, [2, 4, 8]),
       contend_dispatches: Keyword.get(opts, :contend_dispatches, 10),
-      contend_rounds: Keyword.get(opts, :contend_rounds, 1),
+      contend_rounds: positive!(:contend_rounds, Keyword.get(opts, :contend_rounds, 1)),
       contend_arms:
         case opts[:contend_arms] do
           nil -> [:base]
@@ -570,6 +570,15 @@ defmodule Bench do
       keep: Keyword.get(opts, :keep, false)
     }
   end
+
+  defp positive!(_option, value) when is_integer(value) and value > 0, do: value
+
+  defp positive!(option, value),
+    do:
+      raise(
+        ArgumentError,
+        "--#{String.replace(to_string(option), "_", "-")} must be at least 1, got #{inspect(value)}"
+      )
 
   defp arm!("narrow"), do: :narrow
   defp arm!("narrow2"), do: :narrow2
@@ -1413,10 +1422,11 @@ defmodule Bench do
   end
 
   def contend_run(opts, body) do
-    for round <- 1..opts.contend_rounds,
-        n <- opts.contend_sizes,
-        {k, k_index} <- Enum.with_index(opts.contend_k),
-        arm <- contend_arm_order(opts.contend_arms, round + k_index) do
+    cells = for n <- opts.contend_sizes, k <- opts.contend_k, do: {n, k}
+
+    for round <- 1..opts.contend_rounds//1,
+        {{n, k}, cell} <- Enum.with_index(cells),
+        arm <- contend_arm_order(opts.contend_arms, cell + round - 1) do
       # Each block folds an entity of its own, seeded with the same `n` events, so no arm or
       # level reads what an earlier one appended.
       entity = UUID.uuid4()
@@ -1493,9 +1503,10 @@ defmodule Bench do
     end
   end
 
-  # The arms in the given order on an odd step and reversed on an even one, so across rounds
-  # and levels each arm runs first as often as the other.
-  defp contend_arm_order(arms, step) when rem(step, 2) == 1, do: arms
+  # The arms in the given order on an even step and reversed on an odd one. The step is the
+  # block's place in its round (across sizes and levels) plus the round, so the order flips from
+  # each block to the next and, for one size and level, from each round to the next.
+  defp contend_arm_order(arms, step) when rem(step, 2) == 0, do: arms
   defp contend_arm_order(arms, _step), do: Enum.reverse(arms)
 
   def plans_run(config, opts, entities, small_entity, broads) do
