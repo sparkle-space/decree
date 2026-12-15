@@ -98,11 +98,14 @@ defmodule Decree.Store.Storage.QueryPlanTest do
           direction <- [:forward, :backward],
           positioned <- [[], [1]],
           narrow <- [nil, {:with_stream, ["type-1"]}, {:without_stream, ["type-1"]}] do
-        plan = explain(context, items, direction, "tag-1", [1], positioned, counter, narrow)
+        plan =
+          explain(context, items, direction, "tag-1", [1], positioned, counter, narrow, true)
+
         label = inspect({counter, direction, positioned, narrow})
 
         assert %{"Node Type" => "Merge Append"} = plan, label <> "\n" <> summary(plan)
         assert_sorted_grouping(plan, positioned, label)
+        assert_no_wide_sort(plan, label)
 
         # Not a cost: with every sort priced out, the grouping still cannot be hashed.
         {:ok, priced} =
@@ -117,11 +120,13 @@ defmodule Decree.Store.Storage.QueryPlanTest do
               [1],
               positioned,
               counter,
-              narrow
+              narrow,
+              true
             )
           end)
 
         assert_sorted_grouping(priced, positioned, label)
+        assert_no_wide_sort(priced, label)
       end
     end
 
@@ -588,7 +593,8 @@ defmodule Decree.Store.Storage.QueryPlanTest do
          tag_items,
          positioned \\ [],
          counter \\ false,
-         narrow \\ nil
+         narrow \\ nil,
+         verbose \\ false
        ) do
     %{plan_conn: conn, schema: schema} = context
 
@@ -625,10 +631,13 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     params = params ++ wide_types
 
     %Postgrex.Result{rows: [[[%{"Plan" => plan}]]]} =
-      Postgrex.query!(conn, "EXPLAIN (FORMAT JSON) " <> statement, params)
+      Postgrex.query!(conn, explain_prefix(verbose) <> statement, params)
 
     plan
   end
+
+  defp explain_prefix(true), do: "EXPLAIN (VERBOSE, FORMAT JSON) "
+  defp explain_prefix(false), do: "EXPLAIN (FORMAT JSON) "
 
   defp compile(items) do
     {:ok, %Query{} = query} = Query.compile(items)
@@ -695,6 +704,23 @@ defmodule Decree.Store.Storage.QueryPlanTest do
 
     assert "Sorted" in strategies and "Hashed" not in strategies,
            label <> " " <> inspect(strategies) <> "\n" <> summary(plan)
+  end
+
+  # A merge only needs each arm ordered, so a sort over the fetched rows could still feed one.
+  # No sort or incremental sort may output an event's body, or read `events` beneath it: the
+  # narrow rows are sorted, and the wide ones are fetched in their order. The plan is VERBOSE,
+  # so each node lists its output columns.
+  defp assert_no_wide_sort(plan, label) do
+    wide = ~r/\.(data|metadata|created_at|correlation_id|causation_id)$/
+
+    wide_sorts =
+      for %{"Node Type" => type} = node <- nodes(plan),
+          type in ["Sort", "Incremental Sort"],
+          Enum.any?(node["Output"] || [], &(&1 =~ wide)) or
+            Enum.any?(nodes(node), &(&1["Relation Name"] == "events")),
+          do: {type, node["Output"]}
+
+    assert wide_sorts == [], label <> " " <> inspect(wide_sorts) <> "\n" <> summary(plan)
   end
 
   # The tags of 2,000 facts are 2,000 rows. Joined as `hit_tags` by a nested loop on a join
