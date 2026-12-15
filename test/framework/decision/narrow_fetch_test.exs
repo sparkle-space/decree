@@ -2,7 +2,9 @@ defmodule Decree.NarrowFetchFixtures do
   @moduledoc false
 
   # A decision reading two types: `Upcast`, whose upcaster copies every key its metadata holds
-  # into the event, and `Plain`, with no upcaster. Another reads a type its fold decrypts.
+  # into the event, and `Plain`, with no upcaster. Another reads a type its fold decrypts. A
+  # third reads `Recast`, a stored type with no upcaster whose decoder answers a `Recasted`,
+  # which has one.
 
   defmodule Upcast do
     @moduledoc false
@@ -41,6 +43,47 @@ defmodule Decree.NarrowFetchFixtures do
     defstruct [:scope, :note]
   end
 
+  defmodule Recasted do
+    @moduledoc false
+    defstruct [
+      :scope,
+      :note,
+      :event_id,
+      :stream_id,
+      :stream_version,
+      :correlation_id,
+      :causation_id,
+      :created_at,
+      :user_key
+    ]
+
+    defimpl Decree.Event.Upcaster do
+      def upcast(event, metadata) do
+        %{
+          event
+          | event_id: metadata.event_id,
+            stream_id: metadata.stream_id,
+            stream_version: metadata.stream_version,
+            correlation_id: metadata.correlation_id,
+            causation_id: metadata.causation_id,
+            created_at: metadata.created_at,
+            user_key: Map.get(metadata, "user_key")
+        }
+      end
+    end
+  end
+
+  defmodule Recast do
+    @moduledoc false
+    @derive Jason.Encoder
+    defstruct [:scope, :note]
+
+    defimpl Decree.Serialization.JsonDecoder do
+      def decode(%Decree.NarrowFetchFixtures.Recast{scope: scope, note: note}),
+        do: %Decree.NarrowFetchFixtures.Recasted{scope: scope, note: note}
+    end
+  end
+
   defmodule Folding do
     @moduledoc false
     defstruct [:command_id, :claim_id, :scope, script: %{}]
@@ -73,6 +116,33 @@ defmodule Decree.NarrowFetchFixtures do
         _script -> %Claimed{claim_id: command.claim_id, scope: command.scope, note: "decided"}
       end
     end
+  end
+
+  defmodule Recasting do
+    @moduledoc false
+    defstruct [:command_id, :claim_id, :scope, script: %{}]
+  end
+
+  defmodule RecastDecision do
+    @moduledoc false
+    use Decree.Decision, create: false
+
+    alias Decree.NarrowFetchFixtures.{Plain, Recast}
+
+    def command_window_ms, do: 300_000
+
+    def query(command, _tag_context) do
+      [
+        [
+          types: [Atom.to_string(Recast), Atom.to_string(Plain)],
+          tags: ["scope:" <> command.scope]
+        ]
+      ]
+    end
+
+    def initial_state, do: []
+    def evolve(state, event), do: state ++ [event]
+    def decide(state, command), do: command.script.decide.(state, command)
   end
 
   defmodule Personal do
@@ -120,6 +190,12 @@ defmodule Decree.NarrowFetchFixtures do
       identity: :claim_id,
       identity_prefix: "narrow-personal-"
     )
+
+    decide(Decree.NarrowFetchFixtures.Recasting,
+      to: Decree.NarrowFetchFixtures.RecastDecision,
+      identity: :claim_id,
+      identity_prefix: "narrow-recast-"
+    )
   end
 
   defmodule NarrowApp do
@@ -131,7 +207,9 @@ defmodule Decree.NarrowFetchFixtures do
       personal_metadata_keys: [:email],
       event_store: [
         event_store: Decree.FrameworkEventStore,
-        conditional_appends: [stream_prefixes: ["narrow-folding-", "narrow-personal-"]]
+        conditional_appends: [
+          stream_prefixes: ["narrow-folding-", "narrow-personal-", "narrow-recast-"]
+        ]
       ],
       registry: :local
 
@@ -161,7 +239,7 @@ defmodule Decree.Decision.NarrowFetchTest do
   alias Decree.Event.Append
   alias Decree.EventStore.EventData
   alias Decree.NarrowFetchFixtures.{Folding, NarrowApp, OtherTypeProvider, Personal, Plain}
-  alias Decree.NarrowFetchFixtures.Upcast
+  alias Decree.NarrowFetchFixtures.{Recast, Recasted, Recasting, Upcast}
   alias Decree.PersonalFields.Fixtures.Events.Plain, as: PersonalPlain
   alias Decree.PersonalFields.Fixtures.Events.Registered
   alias Decree.PersonalFields.Fixtures.Keys
@@ -310,6 +388,43 @@ defmodule Decree.Decision.NarrowFetchTest do
 
       assert [opts] = reads()
       assert Keyword.fetch!(opts, :narrow) == narrow
+    end
+
+    test "is fetched in full when a narrow event decodes to a struct with an upcaster" do
+      scope = scope()
+      seed_full(%Recast{scope: scope, note: "a"}, scope)
+      seed_full(%Plain{scope: scope, note: "b"}, scope)
+
+      # The released read: unconsolidated, so in full, and the upcaster sees every key.
+      {released, nil} = folded(Recasting, scope)
+
+      assert {:error, {:folded, [%Recasted{note: "a"} = recasted, %Plain{note: "b"}]}} = released
+
+      assert is_binary(recasted.event_id)
+      assert "other-" <> _uuid = recasted.stream_id
+      assert recasted.stream_version == 1
+      assert is_binary(recasted.correlation_id) and is_binary(recasted.causation_id)
+      assert %DateTime{} = recasted.created_at
+      assert recasted.user_key == "user-value"
+
+      consolidate!()
+
+      command = %Recasting{
+        command_id: UUID.uuid4(),
+        claim_id: UUID.uuid4(),
+        scope: scope,
+        script: %{decide: fn state, _command -> {:error, {:folded, state}} end}
+      }
+
+      # The stored type has no upcaster, so the first read is narrow; its event decodes to one
+      # that has, so the read is done again in full, and that answer is the one folded.
+      assert NarrowApp.dispatch(command, timeout: 60_000) == released
+
+      assert [narrow_read, answered] = reads()
+      assert [stream: false, wide_types: wide] = Keyword.fetch!(narrow_read, :narrow)
+      refute Atom.to_string(Recast) in wide
+      assert Atom.to_string(Recasted) in wide
+      refute Keyword.has_key?(answered, :narrow)
     end
 
     test "unconsolidated, is fetched in full: no `narrow:`" do
