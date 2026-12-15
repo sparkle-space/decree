@@ -575,11 +575,11 @@ defmodule Decree.Decision.Dispatch do
   end
 
   # Steps 4 and 5 a page at a time, in position order. Every position the read answered with
-  # an event is read, as a whole read reads every matched event, so an unknown type refuses as
-  # it does there, and only the decision's own are folded. A page's events are dropped once
-  # folded. Answers the state and `fold_time`, the paging, its page reads included. A read that
-  # answered no positions, which only a store reading the positioned form whole would, folds
-  # as a whole read does.
+  # an event is read, as a whole read reads every matched event, so, once step 3 has passed, an
+  # unknown type refuses as it does there, and only the decision's own are folded. A page's
+  # events are dropped once folded. Answers the state and `fold_time`, the paging, its page
+  # reads included. A read that answered no positions, which only a store reading the
+  # positioned form whole would, folds as a whole read does.
   defp paged_fold(%__MODULE__{} = dispatch, %Merged{positions: nil} = merged, answers),
     do: fold_timed(dispatch, merged, answers)
 

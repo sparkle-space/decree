@@ -462,7 +462,9 @@ defmodule Decree.Decision do
   of a type this release does not know (one appended by a newer release) answers
   `{:error, :unknown_event_type}`, with nothing appended and no retry: only an instance that
   knows the type can decide on it. A fact only the index item matched has no body in the read,
-  so its type is never deserialized and does not refuse: the fold reads its tags alone.
+  so its type is never deserialized and does not refuse: the fold reads its tags alone. A
+  paged attempt reads no event before `max_events` and the index and activation checks, so
+  there a refusal on one of them answers ahead of `:unknown_event_type` (see "Paged fold").
 
   A paged attempt (see "Paged fold") whose page comes back without an event at a position its
   read answered answers `{:error, :paged_fold_missing_event}`, with nothing appended and no
@@ -577,13 +579,24 @@ defmodule Decree.Decision do
   reads no event, and step 3 runs on what the read answered. Then every position that has an
   event is read, 5,000 to a page, in position order and under the same snapshot. A page's
   events are upcast, the decision's own are folded, and the page is dropped. The transaction
-  ends before step 6, and steps 6 to 8 run on the folded state as on a whole read, so the
-  answer is the one the same decision answers whole on the same snapshot. A page is fetched
-  as a whole read fetches its events (see "What a dispatch does"), and one whose event
-  decodes to a struct with an upcaster is fetched again in full. A page that comes back
-  without an event at a position the read answered is a fault, never a race, since the
-  snapshot holds an event at every one of them: the attempt answers
+  ends before step 6, and steps 6 to 8 run on the folded state as on a whole read, so on
+  events it can read the answer is the one the same decision answers whole on the same
+  snapshot. A page is fetched as a whole read fetches its events (see "What a dispatch
+  does"), and one whose event decodes to a struct with an upcaster is fetched again in full.
+  A page that comes back without an event at a position the read answered is a fault, never a
+  race, since the snapshot holds an event at every one of them: the attempt answers
   `{:error, :paged_fold_missing_event}` (see "Answers").
+
+  Beside a matched event it cannot read, the order of the refusals differs. A paged attempt
+  decides `max_events` and step 3's index and activation checks on the positions, before it
+  reads any event, while a whole read deserializes, maps and upcasts each event as it reads
+  it, before those checks. So where a matched event is of a type this release does not know,
+  a paged attempt one of those checks refuses answers `{:error, :decision_query_too_large}`,
+  `{:error, :tag_index_not_enabled}` or `{:error, :decision_not_activated}`, while the same
+  decision read whole answers `{:error, :unknown_event_type}` when its read, which stops at
+  `max_events + 1` events, reaches that event, and the same refusal when it does not. When
+  those checks pass, both answer `{:error, :unknown_event_type}`. A raise in deserializing,
+  mapping or upcasting a matched event comes in the same order. Neither appends anything.
 
   It costs a transaction on every attempt, a few milliseconds on a small read, so a decision
   whose reads stay small leaves it off. A paged attempt keeps no read, so it has no
