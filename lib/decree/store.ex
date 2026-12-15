@@ -733,9 +733,13 @@ defmodule Decree.Store do
         :tag_items,
         :position_items,
         :deletion_counter,
-        :narrow
+        :narrow,
+        :positions_only
       ]
       @accepted_overrides_stream_query [:direction, :from]
+
+      # Options a read takes from the call alone, never from the store's configuration.
+      @call_only_read_options [:narrow, :positions_only]
 
       # `narrow:` is internal, and not part of `c:Decree.Store.read_query/2`'s contract or of
       # `t:read_query_option/0`: `Decree.EventStore.read_query_narrow/4` sends it for a
@@ -746,17 +750,61 @@ defmodule Decree.Store do
       @doc false
       def __narrow_read__, do: true
 
+      # A decision's paged fold (see "Paged fold" in `Decree.Decision`) reads through
+      # `positions_only:`, `read_bodies/2` and `read_transaction/2`, all internal, and not part
+      # of `Decree.Store`'s contract: `Decree.EventStore` sends them only to a store module made
+      # with `use Decree.Store`, which `__paged_read__/0` marks. Any other store module is read
+      # whole, with no transaction. `positions_only:`, like `narrow:`, is taken from the call's
+      # own options only, never from the store's configuration.
+      @doc false
+      def __paged_read__, do: true
+
       def read_query(items, opts \\ []) do
         overrides = Keyword.take(opts, @accepted_overrides_read_query)
         {conn, opts} = parse_opts(opts)
 
         opts =
           opts
-          |> Keyword.delete(:narrow)
+          |> Keyword.drop(@call_only_read_options)
           |> Keyword.merge(overrides)
           |> Keyword.put_new(:count, @default_count)
 
         Stream.read_query(conn, items, opts)
+      end
+
+      @doc false
+      # A paged fold's page: the events at the `$all` positions, in their order, as
+      # `read_query/2` fetches a positioned read's events, `narrow:` included.
+      def read_bodies(positions, opts \\ []) do
+        overrides = Keyword.take(opts, [:narrow])
+        {conn, opts} = parse_opts(opts)
+
+        opts =
+          opts
+          |> Keyword.drop(@call_only_read_options)
+          |> Keyword.merge(overrides)
+
+        Stream.read_bodies(conn, positions, opts)
+      end
+
+      @doc false
+      # A paged fold's transaction, on the store's own pool: `fun` runs with `[conn: tx]` in
+      # one `REPEATABLE READ, READ ONLY` transaction, held no longer than the store's
+      # `timeout` (see `Decree.Store.Streams.Stream.read_transaction/3`). It takes no caller's
+      # connection: on one already inside a transaction that has run nothing, the isolation
+      # statement would succeed and change the caller's transaction. So `conn:` raises, before
+      # any statement.
+      def read_transaction(fun, opts \\ []) when is_function(fun, 1) do
+        if Keyword.has_key?(opts, :conn) do
+          raise ArgumentError,
+            message:
+              "#{inspect(__MODULE__)}.read_transaction/2 takes no `:conn`: it runs on the " <>
+                "store's own pool"
+        end
+
+        {conn, opts} = parse_opts(opts)
+
+        Stream.read_transaction(conn, fun, opts)
       end
 
       def read_tags(positions, opts \\ []) do

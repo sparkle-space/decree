@@ -45,6 +45,8 @@ defmodule Decree.Decision.Read do
     # position either copy will do. `keys` is the keyed items' keys, by merged item index.
     # `deletion_counter` is the store's deletion counter as the latest read answered it (the
     # first read's, until `extend/2` moves it to the extension's), nil when it read none.
+    # `positions` is a paged fold's: its one read's matches that have an event, in order, with
+    # `events` empty until a page is read (`Decree.Decision.Dispatch`); nil on any other read.
     defstruct [
       :events,
       :after,
@@ -61,6 +63,7 @@ defmodule Decree.Decision.Read do
       :offset,
       :first_commands,
       :deletion_counter,
+      :positions,
       keys: %{}
     ]
   end
@@ -360,6 +363,7 @@ defmodule Decree.Decision.Read do
       first_commands:
         result.matched_items |> positions_matching(command_indexes(read)) |> MapSet.new(),
       deletion_counter: result.deletion_counter,
+      positions: result.positions,
       keys: read.keys
     }
   end
@@ -482,10 +486,25 @@ defmodule Decree.Decision.Read do
 
   @doc """
   The matched events, both reads together, as `max_events` counts them. A fact only the index
-  item matched is a position in `matched_items` with no event, so it is not counted.
+  item matched is a position in `matched_items` with no event, so it is not counted. A paged
+  fold's read counts its positions, each of which has an event.
   """
   @spec matched_count(%Merged{}) :: non_neg_integer()
+  def matched_count(%Merged{positions: positions}) when is_list(positions), do: length(positions)
   def matched_count(%Merged{events: events}), do: length(events)
+
+  @doc """
+  Of a paged fold's positions, those `business_events/1` keeps of their events: the ones a
+  decision's own item matched, in order.
+  """
+  @spec business_positions(%Merged{}) :: [non_neg_integer()]
+  def business_positions(%Merged{positions: positions} = merged) when is_list(positions) do
+    Enum.filter(positions, fn position ->
+      merged.matched_items
+      |> Map.get(position, [])
+      |> Enum.any?(&MapSet.member?(merged.decision, &1))
+    end)
+  end
 
   @doc """
   The positions matching a framework item, which are the positions whose tags the reads

@@ -25,6 +25,9 @@ defmodule Decree.Store.ReadResult do
     - `deletion_counter` - with the read's `deletion_counter: true`, the store's deletion
       counter (see "Deletable streams" in `Decree.Store`), read in the statement that reads
       `after`, so of the same snapshot. `nil` when the read does not ask for it.
+    - `positions` - `nil`. It is internal to a decision's paged fold (see "Paged fold" in
+      `Decree.Decision`), whose read answers no event and the positions of the matches that
+      have one here, in order.
 
   """
 
@@ -39,7 +42,8 @@ defmodule Decree.Store.ReadResult do
           command_stamps: %{position() => DateTime.t() | nil},
           matched_items: %{position() => [non_neg_integer()]},
           tags: %{position() => [String.t()]},
-          deletion_counter: non_neg_integer() | nil
+          deletion_counter: non_neg_integer() | nil,
+          positions: [position()] | nil
         }
 
   defstruct [
@@ -49,6 +53,7 @@ defmodule Decree.Store.ReadResult do
     :command_stamps,
     :matched_items,
     tags: %{},
-    deletion_counter: nil
+    deletion_counter: nil,
+    positions: nil
   ]
 end

@@ -1,0 +1,128 @@
+<%!--
+  A paged fold's positions read: `read_query.sql.eex`'s positioned form with no body, one
+  statement, so one snapshot under the transaction that runs it. `head`, `grouped`, `hits` and
+  `keyed` are that form's text word for word, so the same hits, cut by `$7` on the bodied
+  ones and never on the bare ones, in the same order, with `head` and `read_at` taken first.
+  `$1` to `$11` are that form's parameters and `$12` its position items.
+
+  `matches` keeps that form's command stamp and tags laterals word for word. In place of a
+  bodied hit's fetch, every hit gets the check a bare hit gets there: its `$all` row has an
+  `original_stream_id`, one `ix_stream_events` probe fenced by `OFFSET 0`. The fetch drops
+  exactly the hits that check drops (see `read_query.sql.eex`), so `matches` holds the
+  positions that form answers. A row answers the hit's items, command stamp, tags and `bare`,
+  which says it is a position the decision's read answers with no event. The host reads the
+  bodied hits' events later, a page at a time, in the same transaction
+  (`read_bodies.sql.eex`). The empty match's arm is that form's.
+
+  `counter` reads the deletion counter as that form does.
+--%>
+WITH head AS MATERIALIZED (
+  SELECT stream_version AS position, clock_timestamp() AS read_at<%= if counter do %>,
+    (SELECT value FROM "<%= schema %>".deletion_counter) AS deletion_counter<% end %>
+  FROM "<%= schema %>".streams
+  WHERE stream_id = 0
+),
+grouped AS (
+  SELECT
+    hit_rows.position,
+    array_agg(hit_rows.item ORDER BY hit_rows.item) AS items,
+    bool_and(hit_rows.item = ANY($12::bigint[])) AS bare
+  FROM (
+<%= positions %>
+  ) AS hit_rows
+  WHERE (SELECT head.read_at FROM head) IS NOT NULL
+  GROUP BY hit_rows.position
+  ORDER BY hit_rows.position <%= order %>
+),
+hits AS (
+  (
+    SELECT grouped.position, grouped.items, grouped.bare
+    FROM grouped
+    WHERE NOT grouped.bare
+    ORDER BY grouped.position <%= order %>
+    LIMIT $7::bigint
+  )
+  UNION ALL
+  (
+    SELECT grouped.position, grouped.items, grouped.bare
+    FROM grouped
+    WHERE grouped.bare
+    ORDER BY grouped.position <%= order %>
+  )
+  ORDER BY position <%= order %>
+),
+keyed AS (
+  SELECT hits.position, hits.items, hits.bare
+  FROM hits
+  ORDER BY hits.position <%= order %>
+),
+matches AS (
+  SELECT
+    keyed.position,
+    keyed.items,
+    c.position IS NOT NULL AS command_row_found,
+    c.stamped_at,
+    t.tags,
+    keyed.bare
+  FROM keyed
+  LEFT JOIN LATERAL (
+    SELECT c.position, c.stamped_at
+    FROM "<%= schema %>".event_tags c
+    WHERE c.tag = $8::text COLLATE "C" AND c.position = keyed.position
+    OFFSET 0
+  ) AS c ON true
+  LEFT JOIN LATERAL (
+    SELECT array_agg(tag ORDER BY tag) AS tags
+    FROM "<%= schema %>".event_tags
+    WHERE keyed.items && $9::bigint[]
+      AND position = keyed.position
+      AND NOT (split_part(tag, ':', 1) = ANY($10::text[]))
+      AND NOT (event_type = ANY($11::text[]))
+    OFFSET 0
+  ) AS t ON true
+  WHERE EXISTS (
+    SELECT 1
+    FROM "<%= schema %>".stream_events se
+    WHERE se.stream_id = 0 AND se.stream_version = keyed.position
+      AND se.original_stream_id IS NOT NULL
+    OFFSET 0
+  )
+  ORDER BY keyed.position <%= order %>
+)
+SELECT
+  <%= if counter do %>answer.deletion_counter,
+  <% end %>answer.head_position,
+  answer.read_at,
+  answer.items,
+  answer.command_row_found,
+  answer.stamped_at,
+  answer.tags,
+  answer.position,
+  answer.bare
+FROM (
+  SELECT
+    <%= if counter do %>(SELECT head.deletion_counter FROM head) AS deletion_counter,
+    <% end %>(SELECT head.position FROM head) AS head_position,
+    (SELECT head.read_at FROM head) AS read_at,
+    matches.*
+  FROM matches
+  UNION ALL
+  SELECT
+    <%= if counter do %>head.deletion_counter,
+    <% end %>head.position,
+    head.read_at,
+    NULL, NULL, NULL, NULL, NULL, NULL
+  FROM head
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM hits
+    WHERE EXISTS (
+      SELECT 1
+      FROM "<%= schema %>".stream_events se
+      WHERE se.stream_id = 0 AND se.stream_version = hits.position
+        AND se.original_stream_id IS NOT NULL
+      OFFSET 0
+    )
+  )
+) AS answer
+ORDER BY answer.position <%= order %>;
