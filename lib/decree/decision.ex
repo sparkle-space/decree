@@ -595,8 +595,12 @@ defmodule Decree.Decision do
   `{:error, :tag_index_not_enabled}` or `{:error, :decision_not_activated}`, while the same
   decision read whole answers `{:error, :unknown_event_type}` when its read, which stops at
   `max_events + 1` events, reaches that event, and the same refusal when it does not. When
-  those checks pass, both answer `{:error, :unknown_event_type}`. A raise in deserializing,
-  mapping or upcasting a matched event comes in the same order. Neither appends anything.
+  those checks pass, a paged attempt answers `{:error, :unknown_event_type}` once it reaches
+  that event's page. It reads and folds a page at a time, so a raise in `c:evolve/2` or
+  `c:evolve/3` while it folds an earlier page answers first, where a whole read, which reads
+  every event before it folds, answers `{:error, :unknown_event_type}`. A raise in
+  deserializing, mapping or upcasting a matched event comes in the same order. Neither
+  appends anything.
 
   It costs a transaction on every attempt, a few milliseconds on a small read, so a decision
   whose reads stay small leaves it off. A paged attempt keeps no read, so it has no
