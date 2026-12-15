@@ -8,7 +8,7 @@ defmodule Decree.PagedFoldFixtures do
 
   alias Decree.DecisionFixtures.Claimed
 
-  for name <- [Whole, Paged, Tight, Personal] do
+  for name <- [Whole, Paged, Tight, Personal, Gated] do
     defmodule Module.concat(__MODULE__, name) do
       @moduledoc false
       defstruct [:command_id, :claim_id, :scope, script: %{}]
@@ -187,6 +187,9 @@ defmodule Decree.PagedFoldFixtures do
     end
   end
 
+  # The activation `GatedDecision` waits for. No test appends one.
+  @switched_on "Elixir.Decree.PagedFoldFixtures.SwitchedOn"
+
   @apps [
     App: "enable_hard_deletes: true",
     PoolApp: "pool_size: 1",
@@ -237,6 +240,13 @@ defmodule Decree.PagedFoldFixtures do
       @personal_fold []
     end
 
+    defmodule Decree.PagedFoldFixtures.GatedDecision do
+      @moduledoc false
+      use Decree.PagedFoldFixtures.Deciding,
+        paged_fold: true,
+        activation: [types: ["#{@switched_on}"], tags: ["feature:paged-gated"]]
+    end
+
     defmodule Decree.PagedFoldFixtures.Router do
       @moduledoc false
       use Decree.Commands.Router
@@ -252,6 +262,8 @@ defmodule Decree.PagedFoldFixtures do
         identity: :claim_id,
         identity_prefix: "pfpersonal-"
       )
+
+      decide(F.Gated, to: F.GatedDecision, identity: :claim_id, identity_prefix: "pfgated-")
     end
 
     #{Enum.map_join(@apps, "\n", &app/1)}
@@ -273,7 +285,7 @@ defmodule Decree.PagedFoldFixtures do
         event_store: [
           #{store},
           conditional_appends: [
-            stream_prefixes: ["pfwhole-", "pfpaged-", "pftight-", "pfpersonal-"]
+            stream_prefixes: ["pfwhole-", "pfpaged-", "pftight-", "pfpersonal-", "pfgated-"]
           ]
         ],
         registry: :local
@@ -294,8 +306,10 @@ end
 defmodule Decree.Decision.PagedFoldTest do
   # A decision with `paged_fold: true` reads its matched positions, then their events a page of
   # 5,000 at a time, in one `REPEATABLE READ, READ ONLY` transaction, and answers what the same
-  # decision answers on a whole read. Some tests load the consolidated upcaster protocol, which
-  # is global, so this case is never async.
+  # decision answers on a whole read, but for the order of its refusals beside an event it
+  # cannot read: it decides `max_events` and the index and activation checks on the positions,
+  # before it reads any event. Some tests load the consolidated upcaster protocol, which is
+  # global, so this case is never async.
   use Decree.DecisionStoreCase
 
   alias Decree.Commands.ExecutionResult
@@ -305,6 +319,7 @@ defmodule Decree.Decision.PagedFoldTest do
   alias Decree.PagedFoldFixtures.{
     App,
     BoundApp,
+    Gated,
     HoldApp,
     PageBoundApp,
     Paged,
@@ -430,7 +445,7 @@ defmodule Decree.Decision.PagedFoldTest do
 
   defp notes(state), do: Enum.map(state, & &1.note)
 
-  describe "a paged decision answers what the same decision answers whole" do
+  describe "a paged decision answers what the same decision answers whole, on events it can read" do
     setup do
       start!(App)
       :ok
@@ -868,6 +883,126 @@ defmodule Decree.Decision.PagedFoldTest do
       spans = spans(ShortApp)
       assert page_sizes(spans) == [2]
       assert spans.reads == []
+    end
+  end
+
+  # A whole read deserializes each event as it reads it, before `max_events` and step 3's
+  # checks, so an event of a type this release does not know answers `:unknown_event_type`
+  # there. A paged attempt decides those on the positions, before it reads any event, so they
+  # answer first, and the unknown type only once they pass. Each appends nothing.
+  describe "beside a matched event of an unknown type" do
+    setup do
+      start!(App)
+      start!(StrictApp)
+      :ok
+    end
+
+    test "a paged attempt refuses on `max_events` where the same decision read whole answers `:unknown_event_type`" do
+      scope = scope()
+
+      # The unknown event first, so the whole read, cut at `max_events + 1`, reads it.
+      unknown(scope)
+      for note <- ~w(a b c d e f), do: claimed(scope, note)
+
+      claim_id = UUID.uuid4()
+      query = with_unknown()
+
+      paged = command(Tight, scope, claim_id: claim_id, query: query)
+
+      assert {:error, :decision_query_too_large} =
+               capture_log_answer(fn -> dispatch(App, paged) end)
+
+      paged_spans = spans(App)
+      assert page_sizes(paged_spans) == []
+      assert paged?(paged_spans) == [true]
+      # Both reads are cut at `max_events + 1`.
+      assert matched(paged_spans) == [6]
+
+      # `StrictApp`'s store module takes no paged fold, so the same decision reads whole.
+      whole = command(Tight, scope, claim_id: claim_id, query: query)
+
+      assert {:error, :unknown_event_type} =
+               capture_log_answer(fn -> dispatch(StrictApp, whole) end)
+
+      assert spans(StrictApp).reads == []
+
+      assert stored("pftight-" <> claim_id, App) == []
+    end
+
+    test "a paged attempt with no refusal on its positions answers `:unknown_event_type` from its page" do
+      scope = scope()
+      claimed(scope, "a")
+      unknown(scope)
+      claimed(scope, "b")
+
+      claim_id = UUID.uuid4()
+      query = with_unknown()
+
+      whole = dispatch(App, command(Whole, scope, claim_id: claim_id, query: query))
+      whole_spans = spans(App)
+      assert {:error, :unknown_event_type} = whole
+      assert page_sizes(whole_spans) == []
+      assert whole_spans.reads == []
+
+      paged = dispatch(App, command(Paged, scope, claim_id: claim_id, query: query))
+      assert {:error, :unknown_event_type} = paged
+
+      # It passed its checks on the positions, then raised reading its one page, whose span
+      # stops with the error; the read event, emitted once the fold is done, never was.
+      paged_spans = spans(App)
+      assert [%{positions: 3, error: :error}] = paged_spans.pages
+      assert paged_spans.reads == []
+
+      assert stored("pfwhole-" <> claim_id, App) == []
+      assert stored("pfpaged-" <> claim_id, App) == []
+    end
+
+    test "a paged attempt refuses `:decision_not_activated` where the same decision read whole answers `:unknown_event_type`" do
+      scope = scope()
+      claimed(scope, "a")
+      unknown(scope)
+
+      claim_id = UUID.uuid4()
+      query = with_unknown()
+
+      paged = command(Gated, scope, claim_id: claim_id, query: query)
+
+      assert {:error, :decision_not_activated} =
+               capture_log_answer(fn -> dispatch(App, paged) end)
+
+      paged_spans = spans(App)
+      assert page_sizes(paged_spans) == []
+      assert paged_spans.reads == []
+
+      whole = command(Gated, scope, claim_id: claim_id, query: query)
+
+      assert {:error, :unknown_event_type} =
+               capture_log_answer(fn -> dispatch(StrictApp, whole) end)
+
+      assert stored("pfgated-" <> claim_id, App) == []
+    end
+  end
+
+  @unknown_type "Elixir.Decree.X16.NotYetReleasedPagedEvent"
+
+  # An event of a type this release does not know, as a newer release would append it. The
+  # type names no module, so the store's serializer does not know it.
+  defp unknown(scope) do
+    :ok =
+      EventStore.append_to_stream(App, "other-" <> UUID.uuid4(), :any_version, [
+        %EventData{
+          event_type: @unknown_type,
+          data: %{"note" => "from a newer release"},
+          metadata: %{},
+          tags: ["scope:" <> scope]
+        }
+      ])
+  end
+
+  # The scope's `Claimed` events and its events of the unknown type.
+  defp with_unknown do
+    fn command ->
+      [[types: [PagedFoldFixtures.claimed(), @unknown_type], tags: ["scope:" <> command.scope]]]
     end
   end
 
