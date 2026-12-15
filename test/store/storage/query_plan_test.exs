@@ -741,8 +741,16 @@ defmodule Decree.Store.Storage.QueryPlanTest do
 
     assert [gate] = gates, label <> " " <> inspect(head_plans) <> "\n" <> summary(plan)
 
+    # A subplan of the gate itself runs with its filter, maybe before `head` is read, so only
+    # the gate's input counts as gated; the grouping's inventory keeps every subplan.
     probes = grouping |> nodes_outside_init_plans() |> Enum.filter(&probe?/1)
-    gated = gate |> nodes_outside_init_plans() |> Enum.filter(&probe?/1)
+
+    gated =
+      for input <- gate["Plans"] || [],
+          input["Parent Relationship"] not in ["InitPlan", "SubPlan"],
+          node <- nodes_outside_init_plans(input),
+          probe?(node),
+          do: node
 
     assert probes != [] and probes == gated, label <> "\n" <> summary(plan)
   end
