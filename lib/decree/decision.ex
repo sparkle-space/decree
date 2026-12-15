@@ -625,7 +625,9 @@ defmodule Decree.Decision do
   `[:decree, :event_store, :read_bodies]` for each page, stop inside the transaction, as a
   store span stops inside one whenever a read is sent with a caller's `conn:`: a handler on
   them runs while the attempt holds its connection, and must not check out from the same
-  pool.
+  pool. So does the store reader's warning log when the positions read or a page's read
+  fails: a synchronous `Logger` handler on it runs inside the transaction, and must not check
+  out from the same pool either.
 
   The build refuses `paged_fold: true`:
 
