@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+## 0.10.2 (2026-12-15)
+
 - **Changed: a query read sorts positions, not full rows.** `read_query/2`'s statement, which every decision and rule read, the incremental retry's extension and the narrow fetch also send, sorted its answer once, at the end, over every matched event's full row, and grouped its matched positions by hash. Past a few thousand matches both spilled to disk at a server's default `work_mem`: at 100,000 matched events, 23,837 temporary blocks a read. The positions are now grouped by a sorted aggregate, and each event's row is fetched in the order of the sorted positions, so no full row is sorted: at 100,000 the read writes 1,492 temporary blocks, and at 10,000 none. No setting is changed and no transaction is opened, so the read is still one plain statement, inside a caller's transaction too. The answer is unchanged, in every form: the same events in the same order, `after`, `read_at`, command stamps, matched items, tags and the deletion counter. `read_at` is still taken before any matched position is read. The statement's text changes, so `pg_stat_statements` counts it as a new statement.
 
 ## 0.10.1 (2026-12-15)
