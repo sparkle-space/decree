@@ -5,6 +5,10 @@ defprotocol Decree.Serialization.JsonDecoder do
 
   The protocol is optional. The default behaviour is to return the value if
   an explicit protocol is not defined.
+
+  An implementation must not read the store when a `Decree.Decision` declared with
+  `paged_fold: true` reads its type: it then runs while the attempt holds its connection (see
+  "Paged fold" in `Decree.Decision`).
   """
   @fallback_to_any true
   def decode(data)

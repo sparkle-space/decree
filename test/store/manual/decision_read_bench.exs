@@ -38,6 +38,13 @@
 #           `uptime`'s 1-minute load at its start and end. Per arm: the median and max wall and
 #           peak rise, the median statement figures, the load's min and max over the run, and
 #           one dispatch at the router's default timeout of 5,000 ms, whose answer is printed.
+#           Two further arms, given by `--arms`: `narrow2` dispatches the `narrow` arm's decision
+#           again, interleaved, so the spread between the two is the run's noise; `paged`
+#           dispatches the same decision with `paged_fold: true` over the `narrow` arm's
+#           entity. A paged dispatch's store read span is its positions read, its pages are
+#           `[:decree, :event_store, :read_bodies]` spans, and pg_stat_statements' figures are
+#           its positions read's and, summed over its calls, its page statement's. The run checks
+#           that a paged dispatch read one page per 5,000 matched events and any other none.
 #   small - an entity of `--small-events` events, dispatched through four decisions that
 #           differ only in `max_events` (1,000, 10,000, 100,000, 1,000,000): the read's `count`
 #           is `max_events + 1`, the per-probe `LIMIT`, so this shows whether a larger bound
@@ -56,20 +63,24 @@
 #           other with the entity tag; both match the same `--broad-matched` events.
 #   contend - per size N in `--contend-sizes` and K in `--contend-k`, K processes each run
 #           `--contend-dispatches` dispatches back to back on one entity of N events, through a
-#           decision whose own event matches its item: answers, attempts and latency. Per
+#           decision whose own event matches its item: answers, attempts and latency. Each block
+#           (round, size, K and arm) seeds an entity of its own, so none reads what an earlier
+#           one appended, and the arms alternate which runs first across rounds and levels. Per
 #           dispatch: its answer, wall time and attempts, and, from a release that reports them on
 #           the execute span's stop, how many attempts extended the read a failed attempt kept
 #           (`incremental`), how many read in full (`full`) and how many kept a read but fell back
 #           to a full one (`fallbacks`); nil from a release that does not. The block's totals and
 #           `:too_many_attempts` refusals beside them. The printed line leaves the per-dispatch
-#           list out; the JSON keeps it.
+#           list out; the JSON keeps it. `--contend-arms` adds `paged`, the same decision with
+#           `paged_fold: true`, which keeps no read for its retries.
 #   plans - with `auto_explain` loaded for the bench database's sessions, one dispatch per size
 #           and per small decision; the plans go to the server's log, which this run does not read.
 #
 # Options (lists are comma-separated):
 #   --only sizes,small,hot,refuse,broad,contend,plans  which runs (default: sizes,small,hot)
 #   --sizes 1000,10000,100000,1000000
-#   --arms narrow,wide          the sizes run's arms, interleaved in each round (default: both)
+#   --arms narrow,wide          the sizes run's arms, interleaved in each round (default:
+#                               narrow,wide; also narrow2 and paged)
 #   --repeats 5
 #   --body-bytes 250            each event's body, random base64 (one body for every event)
 #   --batch 1000                events per seeding append
@@ -85,6 +96,8 @@
 #   --contend-k 2,4,8           dispatches running at once on one entity, through a decision
 #                               whose own event matches its item
 #   --contend-dispatches 10     dispatches each of the K runs back to back
+#   --contend-arms base         the contend run's arms (default: base; also paged)
+#   --contend-rounds 1          how many times the contend run repeats its blocks
 #   --bystander-rate 20         the unrelated writer's appends per second
 #   --refuse-size N             the entity the refuse run reads (default: the largest size)
 #   --broad-sizes 10000,100000  events under the broad group tag
@@ -188,7 +201,7 @@ defmodule Bench.Background do
   use Bench.Plain
 end
 
-for name <- [Bench.Read, Bench.ReadWide] do
+for name <- [Bench.Read, Bench.ReadWide, Bench.ReadPaged] do
   defmodule name do
     @moduledoc false
     use Decree.Command
@@ -232,6 +245,19 @@ defmodule Bench.ReadDecision do
 
   @impl Decree.Decision
   def query(%Bench.Read{entity: entity}, _tag_context), do: item(entity)
+end
+
+# The sizes run's paged arm: `Bench.ReadDecision` with `paged_fold: true`.
+defmodule Bench.ReadPagedDecision do
+  @moduledoc false
+  use Bench.Folding,
+    create: false,
+    paged_fold: true,
+    max_events: 2_000_000,
+    bound_reason: "the read bench measures reads up to its largest size"
+
+  @impl Decree.Decision
+  def query(%Bench.ReadPaged{entity: entity}, _tag_context), do: item(entity)
 end
 
 # The sizes run's wide arm: `Bench.ReadDecision` over `Bench.HistWide`.
@@ -279,35 +305,41 @@ defmodule Bench.Small1m do
   def query(%{entity: entity}, _tag_context), do: item(entity)
 end
 
-defmodule Bench.Contend do
-  @moduledoc false
-  use Decree.Command
-  defstruct [:command_id, :ent_id, :entity]
+for name <- [Bench.Contend, Bench.ContendPaged] do
+  defmodule name do
+    @moduledoc false
+    use Decree.Command
+    defstruct [:command_id, :ent_id, :entity]
+  end
 end
 
-defmodule Bench.ContendDecision do
-  @moduledoc false
-  use Decree.Decision,
-    create: false,
-    max_events: 2_000_000,
-    bound_reason: "the read bench measures reads up to its largest size"
+# The contend run's decision, and its paged arm's, which differs only in `paged_fold: true`.
+for {name, paged_fold} <- [{Bench.ContendDecision, false}, {Bench.ContendPagedDecision, true}] do
+  defmodule name do
+    @moduledoc false
+    use Decree.Decision,
+      create: false,
+      paged_fold: paged_fold,
+      max_events: 2_000_000,
+      bound_reason: "the read bench measures reads up to its largest size"
 
-  @impl Decree.Decision
-  def command_window_ms, do: :timer.minutes(5)
+    @impl Decree.Decision
+    def command_window_ms, do: :timer.minutes(5)
 
-  @impl Decree.Decision
-  def query(%Bench.Contend{entity: entity}, _tag_context),
-    do: [[types: ["Elixir.Bench.Hist", "Elixir.Bench.Step"], tags: ["bent:" <> entity]]]
+    @impl Decree.Decision
+    def query(%{entity: entity}, _tag_context),
+      do: [[types: ["Elixir.Bench.Hist", "Elixir.Bench.Step"], tags: ["bent:" <> entity]]]
 
-  @impl Decree.Decision
-  def initial_state, do: 0
+    @impl Decree.Decision
+    def initial_state, do: 0
 
-  @impl Decree.Decision
-  def evolve(count, %Bench.Hist{}), do: count + 1
-  def evolve(count, %Bench.Step{}), do: count + 1
+    @impl Decree.Decision
+    def evolve(count, %Bench.Hist{}), do: count + 1
+    def evolve(count, %Bench.Step{}), do: count + 1
 
-  @impl Decree.Decision
-  def decide(_count, %Bench.Contend{entity: entity}), do: %Bench.Step{entity: entity}
+    @impl Decree.Decision
+    def decide(_count, %{entity: entity}), do: %Bench.Step{entity: entity}
+  end
 end
 
 for name <- [Bench.Broad, Bench.Narrow] do
@@ -366,6 +398,18 @@ defmodule Bench.Router do
   decide(Bench.Broad, to: Bench.BroadLead, identity: :ent_id, identity_prefix: "bbroad-")
   decide(Bench.Narrow, to: Bench.NarrowLead, identity: :ent_id, identity_prefix: "bnarrow-")
   decide(Bench.Contend, to: Bench.ContendDecision, identity: :ent_id, identity_prefix: "bcont-")
+
+  decide(Bench.ReadPaged,
+    to: Bench.ReadPagedDecision,
+    identity: :ent_id,
+    identity_prefix: "breadp-"
+  )
+
+  decide(Bench.ContendPaged,
+    to: Bench.ContendPagedDecision,
+    identity: :ent_id,
+    identity_prefix: "bcontp-"
+  )
 end
 
 defmodule Bench.Store do
@@ -390,7 +434,9 @@ defmodule Bench.App do
           "bs1m-",
           "bbroad-",
           "bnarrow-",
-          "bcont-"
+          "bcont-",
+          "breadp-",
+          "bcontp-"
         ]
       ]
     ],
@@ -420,6 +466,7 @@ defmodule Bench do
     [:decree, :decision, :refused],
     [:decree, :decision, :execute, :stop],
     [:decree, :event_store, :read_query, :stop],
+    [:decree, :event_store, :read_bodies, :stop],
     [:decree, :event_store, :append_to_streams, :stop]
   ]
 
@@ -454,6 +501,8 @@ defmodule Bench do
           contend_sizes: :string,
           contend_k: :string,
           contend_dispatches: :integer,
+          contend_rounds: :integer,
+          contend_arms: :string,
           password_file: :string,
           out: :string,
           keep: :boolean
@@ -510,15 +559,42 @@ defmodule Bench do
       contend_sizes: contend_sizes,
       contend_k: ints.(:contend_k, [2, 4, 8]),
       contend_dispatches: Keyword.get(opts, :contend_dispatches, 10),
+      contend_rounds: positive!(:contend_rounds, Keyword.get(opts, :contend_rounds, 1)),
+      contend_arms:
+        case opts[:contend_arms] do
+          nil -> [:base]
+          value -> value |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
+        end,
       password_file: opts[:password_file],
       out: opts[:out],
       keep: Keyword.get(opts, :keep, false)
     }
   end
 
+  defp positive!(_option, value) when is_integer(value) and value > 0, do: value
+
+  defp positive!(option, value),
+    do:
+      raise(
+        ArgumentError,
+        "--#{String.replace(to_string(option), "_", "-")} must be at least 1, got #{inspect(value)}"
+      )
+
   defp arm!("narrow"), do: :narrow
+  defp arm!("narrow2"), do: :narrow2
+  defp arm!("paged"), do: :paged
   defp arm!("wide"), do: :wide
-  defp arm!(other), do: raise(ArgumentError, "unknown arm #{inspect(other)}: narrow or wide")
+
+  defp arm!(other),
+    do:
+      raise(
+        ArgumentError,
+        "unknown arm #{inspect(other)}: narrow, narrow2, paged or wide"
+      )
+
+  # Each arm's page size, nil when it does not page: a paged fold's, which no option sets.
+  def page_size(:paged), do: 5_000
+  def page_size(_arm), do: nil
 
   # `uptime`'s 1-minute load average, or nil when it cannot be read.
   def load_1m do
@@ -669,9 +745,13 @@ defmodule Bench do
     |> Map.merge(narrow_read(metadata))
   end
 
-  # Whether a store read was sent with `narrow:`, from its span's options.
+  # Whether a store read was sent with `narrow:`, and whether it read positions alone (a paged
+  # fold's first read, which fetches no event), from its span's options.
   defp narrow_read(%{opts: opts}) when is_list(opts),
-    do: %{narrow: not is_nil(Keyword.get(opts, :narrow))}
+    do: %{
+      narrow: not is_nil(Keyword.get(opts, :narrow)),
+      positions_only: Keyword.get(opts, :positions_only, false)
+    }
 
   defp narrow_read(_metadata), do: %{}
 
@@ -717,7 +797,9 @@ defmodule Bench do
   # Memory: the rise over the pre-dispatch level, sampled every millisecond.
 
   def with_memory(fun) do
-    :erlang.garbage_collect()
+    # Every process, so what an earlier dispatch left in a pool connection or a task does not
+    # lower this one's rise.
+    for pid <- Process.list(), do: :erlang.garbage_collect(pid)
     base = :erlang.memory()
     parent = self()
     sampler = spawn_link(fn -> sample(parent, base, %{total: 0, binary: 0, processes: 0}) end)
@@ -871,14 +953,21 @@ defmodule Bench do
     store_reads =
       for {[:decree, :event_store, :read_query, :stop], m, _} <- rows, do: us(m.duration)
 
+    page_reads =
+      for {[:decree, :event_store, :read_bodies, :stop], m, _} <- rows, do: us(m.duration)
+
     appends =
       for {[:decree, :event_store, :append_to_streams, :stop], m, _} <- rows, do: us(m.duration)
 
     retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
     stop = Enum.find_value(rows, %{}, &execute_stop/1)
 
+    # The reads that fetched events: a paged fold's pages, and every read but its positions read.
     narrow =
-      for {[:decree, :event_store, :read_query, :stop], _m, meta} <- rows, do: meta[:narrow]
+      for {[:decree, :event_store, span, :stop], _m, meta} <- rows,
+          span in [:read_query, :read_bodies],
+          not meta[:positions_only],
+          do: meta[:narrow]
 
     %{
       answer: label(answer),
@@ -887,7 +976,10 @@ defmodule Bench do
       matched: read |> List.last() |> then(&(&1 && &1.matched_events)),
       read_us: read |> Enum.map(&us(&1.read_time)) |> Enum.sum(),
       fold_us: read |> Enum.map(&us(&1.fold_time)) |> Enum.sum(),
-      store_read_us: Enum.sum(store_reads),
+      store_read_us: Enum.sum(store_reads) + Enum.sum(page_reads),
+      positions_read_us: Enum.sum(store_reads),
+      page_read_us: Enum.sum(page_reads),
+      pages: length(page_reads),
       append_us: Enum.sum(appends),
       cycles: length(read),
       narrow_reads: Enum.count(narrow, &(&1 == true)),
@@ -919,19 +1011,20 @@ defmodule Bench do
       sql!(
         config,
         """
-        SELECT calls, round(mean_exec_time::numeric, 2), round(max_exec_time::numeric, 2),
+        SELECT CASE WHEN query LIKE 'WITH head AS MATERIALIZED%' THEN 'read' ELSE 'bodies' END,
+               calls, round(mean_exec_time::numeric, 2), round(max_exec_time::numeric, 2),
                round(mean_plan_time::numeric, 2), rows / greatest(calls, 1),
                shared_blks_hit / greatest(calls, 1), shared_blks_read / greatest(calls, 1),
                temp_blks_written / greatest(calls, 1)
         FROM pg_stat_statements
         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-          AND query LIKE 'WITH head AS MATERIALIZED%'
-        ORDER BY calls DESC
+          AND (query LIKE 'WITH head AS MATERIALIZED%' OR query LIKE 'SELECT p.position%')
+        ORDER BY 1 DESC, calls DESC
         """
       )
 
     names =
-      ~w(calls mean_exec_ms max_exec_ms mean_plan_ms rows_per_call blks_hit_per_call blks_read_per_call temp_blks_per_call)
+      ~w(statement calls mean_exec_ms max_exec_ms mean_plan_ms rows_per_call blks_hit_per_call blks_read_per_call temp_blks_per_call)
 
     Enum.map(rows, fn row ->
       Map.new(Enum.zip(names, Enum.map(row, &num/1)))
@@ -953,14 +1046,20 @@ defmodule Bench do
     check_arms!()
 
     for n <- opts.sizes do
-      commands = %{
-        narrow: fn ->
-          %Bench.Read{
+      read = fn module ->
+        fn ->
+          struct!(module,
             command_id: UUID.uuid4(),
             ent_id: UUID.uuid4(),
             entity: Map.fetch!(entities, n)
-          }
-        end,
+          )
+        end
+      end
+
+      commands = %{
+        narrow: read.(Bench.Read),
+        narrow2: read.(Bench.Read),
+        paged: read.(Bench.ReadPaged),
         wide: fn ->
           %Bench.ReadWide{
             command_id: UUID.uuid4(),
@@ -990,6 +1089,7 @@ defmodule Bench do
             })
 
           check_fetch!(arm, sample)
+          check_paged!(arm, n, sample)
           IO.puts("  size #{n} #{arm} ##{i}: #{inspect(Map.delete(sample, :statements))}")
           sample
         end
@@ -1024,7 +1124,18 @@ defmodule Bench do
     end
   end
 
-  # Every read of a dispatch carried `narrow:`; the arm decides only which rows are wide.
+  # The arm is proved by count, not timing. A paged arm reads ceil(N / page size) pages, any other none, and every arm matches N and
+  # answers ok.
+  defp check_paged!(arm, n, sample) do
+    expected = if size = page_size(arm), do: div(n + size - 1, size), else: 0
+
+    if sample.pages != expected or sample.matched != n or sample.answer != "ok" do
+      raise "the #{arm} arm did not read as expected at #{n}: #{inspect(Map.take(sample, [:pages, :matched, :answer]))}"
+    end
+  end
+
+  # Every read of a dispatch that fetched events carried `narrow:`; the arm decides only which
+  # rows are wide.
   defp check_fetch!(arm, %{narrow_reads: narrow, wide_reads: 0}) when narrow > 0, do: arm
 
   defp check_fetch!(arm, sample) do
@@ -1036,8 +1147,18 @@ defmodule Bench do
     of = fn key -> Enum.map(samples, &Map.fetch!(&1, key)) end
     loads = for sample <- samples, load <- [sample.load_start, sample.load_end], load, do: load
 
-    statement = fn key ->
-      values = for %{statements: [first | _]} <- samples, is_number(first[key]), do: first[key]
+    statement = fn key, kind ->
+      values =
+        for %{statements: statements} <- samples,
+            row = Enum.find(statements, &(&1["statement"] == kind)),
+            row,
+            is_number(row[key]),
+            do:
+              if(kind == "bodies" and key == "mean_exec_ms",
+                do: row[key] * row["calls"],
+                else: row[key]
+              )
+
       if values == [], do: nil, else: median.(values)
     end
 
@@ -1051,10 +1172,14 @@ defmodule Bench do
       peak_total_max_mb: Enum.max(of.(:peak_total_mb)),
       peak_binary_median_mb: median.(of.(:peak_binary_mb)),
       peak_processes_median_mb: median.(of.(:peak_processes_mb)),
-      mean_exec_median_ms: statement.("mean_exec_ms"),
-      blks_hit_median: statement.("blks_hit_per_call"),
-      blks_read_median: statement.("blks_read_per_call"),
-      temp_blks_median: statement.("temp_blks_per_call"),
+      mean_exec_median_ms: statement.("mean_exec_ms", "read"),
+      bodies_exec_total_median_ms: statement.("mean_exec_ms", "bodies"),
+      blks_hit_median: statement.("blks_hit_per_call", "read"),
+      blks_read_median: statement.("blks_read_per_call", "read"),
+      temp_blks_median: statement.("temp_blks_per_call", "read"),
+      positions_read_median_ms: ms(median.(of.(:positions_read_us))),
+      page_read_median_ms: ms(median.(of.(:page_read_us))),
+      pages_median: median.(of.(:pages)),
       load_min: if(loads == [], do: nil, else: Enum.min(loads)),
       load_max: if(loads == [], do: nil, else: Enum.max(loads))
     }
@@ -1296,10 +1421,18 @@ defmodule Bench do
     latency(Task.await(task, :infinity))
   end
 
-  def contend_run(opts, entities) do
-    for n <- opts.contend_sizes, k <- opts.contend_k do
-      entity = Map.fetch!(entities, n)
-      run = {:contend, n, k}
+  def contend_run(opts, body) do
+    cells = for n <- opts.contend_sizes, k <- opts.contend_k, do: {n, k}
+
+    for round <- 1..opts.contend_rounds//1,
+        {{n, k}, cell} <- Enum.with_index(cells),
+        arm <- contend_arm_order(opts.contend_arms, cell + round - 1) do
+      # Each block folds an entity of its own, seeded with the same `n` events, so no arm or
+      # level reads what an earlier one appended.
+      entity = UUID.uuid4()
+      seed_entity!(entity, n, opts.batch, body)
+      run = {:contend, round, n, k, arm}
+      module = if arm == :paged, do: Bench.ContendPaged, else: Bench.Contend
       set_run(run)
       started = System.monotonic_time()
 
@@ -1308,11 +1441,8 @@ defmodule Bench do
         |> Enum.map(fn _ ->
           Task.async(fn ->
             for _ <- 1..opts.contend_dispatches do
-              command = %Bench.Contend{
-                command_id: UUID.uuid4(),
-                ent_id: UUID.uuid4(),
-                entity: entity
-              }
+              command =
+                struct!(module, command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity)
 
               t0 = System.monotonic_time()
               answer = label(dispatch(command))
@@ -1341,9 +1471,14 @@ defmodule Bench do
           |> Map.merge(%{answer: answer, wall_us: wall_us})
         end)
 
+      pages = for {[:decree, :event_store, :read_bodies, :stop], _m, _} <- rows, do: 1
+
       row = %{
+        round: round,
         size: n,
         k: k,
+        arm: arm,
+        pages: length(pages),
         dispatches: length(results),
         answers: frequencies(Enum.map(results, &elem(&1, 0))),
         refused_too_many_attempts: Enum.count(results, &(elem(&1, 0) == "too_many_attempts")),
@@ -1359,10 +1494,20 @@ defmodule Bench do
         ok_per_s: Float.round(oks * 1_000_000 / max(elapsed, 1), 2)
       }
 
-      IO.puts("  contend size #{n} k #{k}: #{inspect(Map.delete(row, :per_dispatch))}")
+      IO.puts(
+        "  contend round #{round} size #{n} k #{k} #{arm}: " <>
+          inspect(Map.delete(row, :per_dispatch))
+      )
+
       row
     end
   end
+
+  # The arms in the given order on an even step and reversed on an odd one. The step is the
+  # block's place in its round (across sizes and levels) plus the round, so the order flips from
+  # each block to the next and, for one size and level, from each round to the next.
+  defp contend_arm_order(arms, step) when rem(step, 2) == 0, do: arms
+  defp contend_arm_order(arms, _step), do: Enum.reverse(arms)
 
   def plans_run(config, opts, entities, small_entity, broads) do
     db = config[:database]
@@ -1578,7 +1723,6 @@ defmodule Bench do
           Enum.uniq(
             opts.sizes ++
               opts.hot_sizes ++
-              if(:contend in opts.runs, do: opts.contend_sizes, else: []) ++
               if(:refuse in opts.runs, do: [opts.refuse_size], else: [])
           )
 
@@ -1668,7 +1812,7 @@ defmodule Bench do
     results =
       if :contend in opts.runs do
         IO.puts("\nRUN contend")
-        Map.put(results, :contend, contend_run(opts, entities))
+        Map.put(results, :contend, contend_run(opts, body))
       else
         results
       end

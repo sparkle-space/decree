@@ -462,7 +462,14 @@ defmodule Decree.Decision do
   of a type this release does not know (one appended by a newer release) answers
   `{:error, :unknown_event_type}`, with nothing appended and no retry: only an instance that
   knows the type can decide on it. A fact only the index item matched has no body in the read,
-  so its type is never deserialized and does not refuse: the fold reads its tags alone.
+  so its type is never deserialized and does not refuse: the fold reads its tags alone. A
+  paged attempt meets its failures in another order, so where more than one would fail it can
+  answer another of them (see "Paged fold").
+
+  A paged attempt (see "Paged fold") whose page comes back without an event at a position its
+  read answered answers `{:error, :paged_fold_missing_event}`, with nothing appended and no
+  retry. It is a fault, not a race: the attempt's snapshot holds an event at every position
+  its read answered, so a store made with `use Decree.Store` never answers a short page.
 
   An exit or a throw from any of it, on any decision, answers
   `{:error, :decision_execution_failed}`. It logs nothing but what
@@ -538,7 +545,8 @@ defmodule Decree.Decision do
       writes tag rows for events at or below the kept `after` between its disable and its
       enable (see `Decree.Store.TagIndex`, "The lifecycle").
 
-  A decision with `c:followup_query/3` keeps nothing, so every retry reads in full. Nor does a
+  A decision with `c:followup_query/3` keeps nothing, so every retry reads in full, and a paged
+  attempt keeps nothing, so every retry pages again (see "Paged fold"). Nor does a
   decision with `activation:` whose read found its activation item's family not enabled by the
   facts at or below `after`: step 3 requires nothing of that family (see "Activation"), so a
   repair whose disable is at or below the kept `after`, or a family never enabled, can write
@@ -558,6 +566,92 @@ defmodule Decree.Decision do
   or later) before any instance runs one with the incremental retry: a delete made by an
   older release does not move it, and a retry could miss it.
 
+  ## Paged fold
+
+      use Decree.Decision, create: false, paged_fold: true
+
+  A decision whose read matches tens of thousands of events can fold them a page at a time
+  instead of holding them all. With `paged_fold: true`, an attempt calls `c:query/2`, then runs
+  the rest of steps 1 to 5 in one `REPEATABLE READ, READ ONLY` transaction on the store's
+  pool. Its read answers the matched positions with no event, and the command stamps, the
+  matched items and the framework items' tags as a whole read does, all of one snapshot, the
+  one the transaction takes there. `max_events` counts the positions, so a read refused on it
+  reads no event, and step 3 runs on what the read answered. Then every position that has an
+  event is read, 5,000 to a page, in position order and under the same snapshot. A page's
+  events are upcast, the decision's own are folded, and the page is dropped. The transaction
+  ends before step 6, and steps 6 to 8 run on the folded state as on a whole read, so where
+  nothing fails the answer is the one the same decision answers whole on the same snapshot. A page is fetched as a whole read fetches its events (see "What a dispatch
+  does"), and one whose event decodes to a struct with an upcaster is fetched again in full.
+  A page that comes back without an event at a position the read answered is a fault, never a
+  race, since the snapshot holds an event at every one of them: the attempt answers
+  `{:error, :paged_fold_missing_event}` (see "Answers").
+
+  Where something fails, the attempt answers the first failure it meets, in its own order:
+  `max_events` and step 3's index and activation checks on the positions, then
+  `c:initial_state/0`, then page by page the page's read and decoding, then its upcasting,
+  then its fold. A whole read meets them in another order: it reads, decodes and upcasts every
+  event it reads, up to `max_events + 1`, before those checks, and folds only after them. So
+  where more than one thing would fail (a matched event of a type this release does not know,
+  a body that does not decode, a raise in a callback, one of those refusals), a paged attempt
+  can answer a different one of them than the same decision read whole. No failure appends
+  anything.
+
+  It costs a transaction on every attempt, a few milliseconds on a small read, so a decision
+  whose reads stay small leaves it off. A paged attempt keeps no read, so it has no
+  incremental retry: every retry pages again from step 1 (see "Incremental retry"). A
+  contended decision leaves it off, or raises its retries.
+
+  The positions are held whole for the attempt, each with its matched items, its stamp and its
+  tags, so a paged attempt's memory still grows with its matched events, about a quarter as
+  fast as a whole read's. A page's events are the rest.
+
+  The attempt holds one connection of the store's pool from its read to its last page, the
+  fold included. The store's `timeout`, 15,000 ms by default, bounds that hold, whatever the
+  dispatch's timeout: past it the pool takes the connection back, and the attempt answers the
+  error the next page's read answers, never another snapshot's events. A deadline that passes
+  after the last page was read leaves the fold to finish, and the attempt answers. A fold that
+  runs longer needs a larger `timeout` on the store, or no `paged_fold:`; a store `timeout` of
+  `:infinity` leaves the dispatch's timeout the only bound. A dispatch that times out, or a
+  task that crashes mid-page, gives the connection back as the task exits. A connection the
+  pool cannot give answers as a whole read answers it. The transaction is begun on the store's
+  own pool, never on a caller's connection, and its first statement sets its isolation: an
+  error there, such as a pool that hands out a connection already inside a transaction that
+  has run a query, is the attempt's answer, never a read under another isolation.
+
+  Whatever runs inside the transaction runs while the attempt holds its connection, so none
+  of it may check out another from the store's pool: on a pool with none free it would queue
+  behind the attempt's own connection until the pool drops it from the queue or the store's
+  `timeout` takes that connection back. Decree's own steps check out none, and
+  `c:query/2` runs before the transaction begins. `c:initial_state/0` and `c:evolve/2` or
+  `c:evolve/3` run inside it, which the callbacks' contract already keeps from any connection
+  (see "Callbacks"). So does the code that makes a page's rows events: the store's
+  serializer, the configured type provider, and the `Decree.Serialization.JsonDecoder` and
+  `Decree.Event.Upcaster` implementations of the types the decision reads. None of them may
+  read the store. The build cannot see them, so it refuses none of them.
+
+  `[:decree, :decision, :read]`, and a refusal on `max_events` with its log and its
+  `[:decree, :decision, :refused]`, are emitted once the transaction has given its
+  connection back, as a whole read emits them holding none, so a handler on them may read the
+  store. The store's spans, `[:decree, :event_store, :read_query]` for the positions read and
+  `[:decree, :event_store, :read_bodies]` for each page, stop inside the transaction, as a
+  store span stops inside one whenever a read is sent with a caller's `conn:`: a handler on
+  them runs while the attempt holds its connection, and must not check out from the same
+  pool. So does the store reader's warning log when the positions read or a page's read
+  fails: a synchronous `Logger` handler on it runs inside the transaction, and must not check
+  out from the same pool either.
+
+  The build refuses `paged_fold: true`:
+
+    - beside a `@personal_fold` that lists an event (see "Personal fields"): decrypting looks
+      keys up, each on a second connection of the pool, while the attempt holds one. An empty
+      `@personal_fold` pages;
+    - beside `c:followup_query/3`, one a later `@before_compile` defines included, which
+      receives the first read's events: a paged read holds none.
+
+  Only a store module made with `use Decree.Store` reads in pages. On any other, a decision
+  with `paged_fold: true` reads whole, with no transaction, as with `paged_fold: false`.
+  `Decree.Decision.Rule` takes no `paged_fold:`, and an aggregate's read never pages.
+
   ## Bounds
 
       use Decree.Decision,
@@ -570,7 +664,8 @@ defmodule Decree.Decision do
 
   Those bounds are the defaults. Lowering one is free. Raising one past its default needs a
   non-empty `bound_reason:`, and the build fails without it, because the default is what
-  was measured.
+  was measured. `paged_fold:` is no bound: it is `false` unless given, and "Paged fold" says
+  what `true` does. Any other option fails the build.
 
     - `max_items` counts condition items, the framework's included: 14 of a decision's own
       plus the command item and the index item is 16, and 13 with an activation item. A
@@ -595,7 +690,8 @@ defmodule Decree.Decision do
       or decrypts costs more. The read takes no lock. A retry after a failed condition reads
       only past the kept read when it can (see "Incremental retry"), but it folds every
       matched event again, and a retry that reads in full reads them all again, so a
-      contended decision's tail still grows with its matched events.
+      contended decision's tail still grows with its matched events. A paged fold reads them
+      a page at a time (see "Paged fold"), and `max_events` still bounds them.
       The repository's `test/store/manual/decision_read_bench.exs`, which the package does
       not ship, measures a store's own figures.
     - `max_batch_events` counts new events, across every member. `$all` is held for each
@@ -632,26 +728,39 @@ defmodule Decree.Decision do
       metadata, the kind alone (`:error`, `:exit` or `:throw`), and is raised again after. A
       read that answered stops with no `error`. Either failure reaches the span above as
       "Answers" says.
+    - `[:decree, :event_store, :read_bodies]`, a span per page of a paged fold (see "Paged
+      fold"), with metadata `application`, `positions`, the number of positions asked, and
+      `opts`. It covers what `[:decree, :event_store, :read_query]` covers, and stops as it does:
+      a page fetched again in full is two spans, the first stopping with no `error`. Its
+      handlers, and those of the positions read's `[:decree, :event_store, :read_query]` span,
+      run while the paged attempt holds its connection, so a handler on them must not check out
+      from the same pool (see "Paged fold").
     - `[:decree, :decision, :read]`, once per completed read cycle, one refused on
       `max_events` included, and none for one refused at step 3. Measurements `items`, `probes`, `matched_events`, `read_time`
       and `fold_time`, the last two in native units, `fold_time` 0 when refused. A read sent
       again in full (above) is in its `read_time` with the first.
       `matched_events` is what `max_events` counts, so no fact only the index item matched.
-      Metadata `application`, `decision`, `attempt` and `incremental`, `true` on an attempt
-      that extended a kept read and `false` on every other. On such an attempt
+      Metadata `application`, `decision`, `attempt`, `incremental`, `true` on an attempt
+      that extended a kept read and `false` on every other, and `paged`, `true` on an attempt
+      that read in pages and `false` on every other. On an incremental attempt
       `matched_events` counts the kept read and the extension together, as `max_events` does,
       `read_time` is the extension's read and checks alone, `fold_time` is the fold of every
       event, and the measurement `extension_matched_events` is the extension's own matched
       events. An attempt that falls back on what its extension holds sends the extension and
       then the full read, and one whose `c:query/2` answered other items sends the full read
       alone. Either emits one event, for the full read: its `read_time` holds step 1, as any
-      full read's does, and leaves the extension out.
+      full read's does, and leaves the extension out. On a paged attempt `read_time` holds
+      step 1, the transaction's begin and its read with the checks, and `fold_time` holds every
+      page's read with the fold. It is emitted once the transaction has given its connection
+      back, as a whole read emits it holding none, so a handler on it may read the store. An
+      attempt whose page read answered an error emits none.
     - `[:decree, :decision, :retry]`, measurement `attempt`, the one that failed. Metadata
       `application`, `decision` and `reason`, `:append_condition_failed` or
       `:new_command_match`.
     - `[:decree, :decision, :refused]`, measurements `value` and `limit`. Metadata
       `application`, `decision` and `bound`, one of `:items`, `:probes`, `:events` and
-      `:batch_events`.
+      `:batch_events`. A paged attempt's refusal on `max_events` emits it once its
+      transaction has given its connection back.
 
   ## Testing
 
@@ -756,8 +865,15 @@ defmodule Decree.Decision do
       @after_compile {Decree.Decision, :__check_build__}
       @after_compile Decree.Decision
       @after_compile {Decree.Decision, :__check_fold__}
+      @after_compile {Decree.Decision, :__check_paged__}
 
-      @decree_decision_bounds Decree.Decision.__bounds__!(__MODULE__, opts)
+      # `paged_fold:` is a decision's alone, so it is taken off here and never reaches
+      # `__bounds__!/2`, which a `Decree.Decision.Rule` shares and where it is unknown.
+      @decree_decision_paged_fold Decree.Decision.__paged_fold__!(__MODULE__, opts)
+      @decree_decision_bounds Decree.Decision.__bounds__!(
+                                __MODULE__,
+                                Keyword.delete(opts, :paged_fold)
+                              )
       @decree_decision_create Decree.Decision.__create__!(__MODULE__, opts)
       @decree_decision_activation Decree.Decision.__activation__!(__MODULE__, opts)
 
@@ -789,6 +905,7 @@ defmodule Decree.Decision do
         Map.merge(@decree_decision_bounds, %{
           create: @decree_decision_create,
           activation: @decree_decision_activation,
+          paged_fold: @decree_decision_paged_fold,
           followup_query?: Decree.Decision.__followup_query__(__MODULE__),
           evolve_keys?: Decree.Decision.__evolve_keys__(__MODULE__),
           index_families: index_families()
@@ -865,6 +982,31 @@ defmodule Decree.Decision do
     end
   end
 
+  # The refusals of `paged_fold: true`, on the final module, every `@before_compile` run, so a
+  # fold or a `followup_query/3` a later hook adds counts. A decision's alone: a rule names
+  # `Decree.Decision`'s `__after_compile__/2` and not this. `__personal_fold__/0` is called as
+  # `__after_compile__/2` calls `index_families/0`, the module not yet loaded under the
+  # compiler, once `Module.defines?/3` says it is there.
+  @doc false
+  def __check_paged__(%Macro.Env{module: module}, _bytecode) do
+    if Module.get_attribute(module, :decree_decision_paged_fold) do
+      if Module.defines?(module, {:__personal_fold__, 0}, :def) and
+           match?([_ | _], module.__personal_fold__()) do
+        raise ArgumentError,
+              "#{inspect(module)} has `paged_fold: true` and its fold decrypts (`@personal_fold` " <>
+                "lists #{inspect(module.__personal_fold__())}): a paged attempt holds one pool " <>
+                "connection for its read and fold, and a key lookup checks out a second, so " <>
+                "on a pool that is short of connections the fold waits on itself"
+      end
+
+      if Module.defines?(module, {:followup_query, 3}, :def) do
+        raise ArgumentError,
+              "#{inspect(module)} has `paged_fold: true` and defines `followup_query/3`, " <>
+                "which receives the first read's events: a paged read holds none of them"
+      end
+    end
+  end
+
   # The fallback, for a module's `@before_compile`, a `Decree.Decision.Rule`'s too. Here and not
   # in `__using__/1`: a default from the module body is final before any `@before_compile` runs,
   # so a later hook's `def` would be a second clause that never matches. One made overridable
@@ -928,6 +1070,19 @@ defmodule Decree.Decision do
     end
 
     bounds
+  end
+
+  @doc false
+  def __paged_fold__!(module, opts) do
+    case Keyword.get(opts, :paged_fold, false) do
+      paged_fold when is_boolean(paged_fold) ->
+        paged_fold
+
+      invalid ->
+        raise ArgumentError,
+              "#{inspect(module)} has an invalid `paged_fold`: #{inspect(invalid)}, expected " <>
+                "a boolean"
+    end
   end
 
   @doc false

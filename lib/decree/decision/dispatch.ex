@@ -33,6 +33,9 @@ defmodule Decree.Decision.Dispatch do
   @retry [:decree, :decision, :retry]
   @refused [:decree, :decision, :refused]
 
+  # A paged fold's page: the events read, and decoded, at once. Fixed, with no option.
+  @page_size 5_000
+
   defstruct [
     :application,
     :decision,
@@ -61,6 +64,12 @@ defmodule Decree.Decision.Dispatch do
     # fell back to the full read.
     :retained,
     :extension,
+    # Inside a paged attempt's transaction, `[conn: transaction]`, which every read of steps 1
+    # to 5 adds to its options; nil everywhere else.
+    :paged_read,
+    # Whether this dispatch's attempts read in pages: a decision with `paged_fold: true` on a
+    # store module that takes it (`paged/1`). False for every read in an aggregate's process.
+    paged: false,
     incremental: 0,
     fallbacks: 0,
     attempt: 1
@@ -402,7 +411,8 @@ defmodule Decree.Decision.Dispatch do
                scope: Enum.uniq([stream_tag | scope_tags]),
                bounds: dispatch.decision.__decision__(),
                fold: PersonalFields.fold_events(dispatch.decision)
-           })}
+           })
+           |> paged()}
         end
     end
   end
@@ -483,10 +493,129 @@ defmodule Decree.Decision.Dispatch do
 
   # Steps 1 to 8, once. Key lookups are remembered for this attempt and no longer, so a retry
   # sees a key erased since.
+  defp cycle(%__MODULE__{paged: true} = dispatch) do
+    paged_cycle(dispatch, System.monotonic_time())
+  end
+
   defp cycle(%__MODULE__{} = dispatch) do
     started = System.monotonic_time()
 
     dispatch |> reads(started) |> decide_on(dispatch, started)
+  end
+
+  # A decision with `paged_fold: true` pages when its store module takes it, and reads whole on
+  # any other, as the narrow fetch reads in full there. The build refuses the option beside
+  # `followup_query/3`; one that has it anyway, as a module built by an older decree could,
+  # reads whole.
+  defp paged(%__MODULE__{bounds: bounds, application: application} = dispatch) do
+    paged? =
+      Map.get(bounds, :paged_fold, false) == true and not bounds.followup_query? and
+        EventStore.paged_read?(application)
+
+    %__MODULE__{dispatch | paged: paged?}
+  end
+
+  # A paged attempt: step 1's `query/2` outside any transaction, then steps 1 to 5 in one
+  # `REPEATABLE READ, READ ONLY` transaction on the store's pool. Its first read answers the
+  # matched positions, with no event, and takes the snapshot every later read sees: steps 2
+  # and 3 and `max_events` run on the positions, then the events are read a page at a time
+  # and folded (`paged_fold/5`). The transaction ends before steps 6 to 8, which run on the
+  # folded state as on a whole read.
+  #
+  # The transaction holds one connection of the store's pool from the positions read to the
+  # last page, the fold included, and the store's `timeout` bounds that hold
+  # (`Decree.Store.Streams.Stream.read_transaction/3`): past it the pool takes the connection
+  # back and the next page fails. The connection also goes back when this task exits, shut
+  # down on the dispatch's timeout or crashed. Nothing in steps 1 to 5 checks out another
+  # connection: the fold decrypts nothing (the build refuses `paged_fold: true` beside a
+  # `@personal_fold` that lists an event), so it looks no key up.
+  #
+  # `[:decree, :decision, :read]`, and a refusal on `max_events` with its log and its
+  # `[:decree, :decision, :refused]`, are emitted after the transaction has given its
+  # connection back, as a whole read emits them holding none, so a handler on them may read
+  # the store. Their measurements are taken inside it, so they are a whole read's. The store's
+  # own spans, the positions read's and each page's, stop inside it, as a read sent with a
+  # caller's `conn:` inside a transaction stops its span there.
+  defp paged_cycle(%__MODULE__{} = dispatch, started) do
+    with {:ok, read} <- first_read(dispatch) do
+      dispatch.application
+      |> EventStore.read_transaction(fn transaction ->
+        dispatch
+        |> struct!(paged_read: transaction)
+        |> paged_reads(read, started)
+      end)
+      |> case do
+        {:folded, merged, reads, tags, state, read_time, fold_time} ->
+          telemetry_read(dispatch, merged, reads, read_time, fold_time)
+          decide_folded(dispatch, merged, reads, tags, state)
+
+        {:too_many_events, merged, reads, read_time} ->
+          refuse_events(dispatch, merged, reads, read_time)
+
+        answer ->
+          answer
+      end
+    end
+  end
+
+  # Steps 1 to 5 inside the transaction. Answers the read's and the fold's times with the
+  # folded state, for `paged_cycle/2` to emit.
+  defp paged_reads(%__MODULE__{} = dispatch, read, started) do
+    case reads(dispatch, {:ok, read}, started) do
+      {:ok, merged, reads, answers, tags} ->
+        read_time = System.monotonic_time() - started
+
+        with {:ok, state, fold_time} <- paged_fold(dispatch, merged, answers) do
+          {:folded, merged, reads, tags, state, read_time, fold_time}
+        end
+
+      answer ->
+        answer
+    end
+  end
+
+  # Steps 4 and 5 a page at a time, in position order. Every position the read answered with
+  # an event is read, as a whole read reads every matched event, so, once step 3 has passed, an
+  # unknown type refuses as it does there, and only the decision's own are folded. A page's
+  # events are dropped once folded. Answers the state and `fold_time`, the paging, its page
+  # reads included. A read that answered no positions, which only a store reading the
+  # positioned form whole would, folds as a whole read does.
+  defp paged_fold(%__MODULE__{} = dispatch, %Merged{positions: nil} = merged, answers),
+    do: fold_timed(dispatch, merged, answers)
+
+  defp paged_fold(%__MODULE__{} = dispatch, %Merged{} = merged, answers) do
+    started = System.monotonic_time()
+    business = merged |> Read.business_positions() |> MapSet.new()
+
+    merged.positions
+    |> Stream.chunk_every(@page_size)
+    |> Enum.reduce_while({:ok, dispatch.decision.initial_state(), answers}, fn page, acc ->
+      {:ok, state, answers} = acc
+
+      with {:ok, events} <- read_page(dispatch, page),
+           recorded = Enum.filter(events, &MapSet.member?(business, &1.event_number)),
+           {:ok, data, answers} <- readable_events(dispatch, recorded, answers) do
+        {:cont, {:ok, fold_read(dispatch, merged, recorded, data, state), answers}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, state, _answers} -> {:ok, state, System.monotonic_time() - started}
+      error -> error
+    end
+  end
+
+  # One page under the transaction's snapshot, which holds an event at every position the
+  # positions read answered, so a missing one is a fault, not a race.
+  defp read_page(%__MODULE__{application: application} = dispatch, page) do
+    case EventStore.read_bodies_narrow(application, page, dispatch.paged_read, dispatch.narrow) do
+      {:ok, events} when length(events) == length(page) -> {:ok, events}
+      {:ok, _events} -> {:error, :paged_fold_missing_event}
+      {:error, _reason} = error -> error
+    end
+  rescue
+    _error in UnknownEventTypeError -> {:error, :unknown_event_type}
   end
 
   # The same, on step 1's answer up to the read, already taken on this attempt in `step_1`
@@ -501,14 +630,20 @@ defmodule Decree.Decision.Dispatch do
   defp decide_on({:ok, merged, reads, answers, tags}, %__MODULE__{} = dispatch, started) do
     read_time = System.monotonic_time() - started
 
-    with {:ok, state} <- fold(dispatch, merged, reads, read_time, answers),
-         :ok <- admit(dispatch, state),
-         {:ok, mode} <- classify(dispatch, merged, tags) do
-      mode |> decide(dispatch, state, merged, reads) |> retain(dispatch, merged, reads)
+    with {:ok, state} <- fold(dispatch, merged, reads, read_time, answers) do
+      decide_folded(dispatch, merged, reads, tags, state)
     end
   end
 
   defp decide_on(answer, %__MODULE__{}, _started), do: answer
+
+  # Steps 6 to 8, on the folded state.
+  defp decide_folded(%__MODULE__{} = dispatch, %Merged{} = merged, reads, tags, state) do
+    with :ok <- admit(dispatch, state),
+         {:ok, mode} <- classify(dispatch, merged, tags) do
+      mode |> decide(dispatch, state, merged, reads) |> retain(dispatch, merged, reads)
+    end
+  end
 
   # A failed condition keeps this attempt's merged read, as the store answered it (decryption
   # never touches it), with its one read's layout, for the next attempt only. Not for a decision
@@ -516,11 +651,11 @@ defmodule Decree.Decision.Dispatch do
   # Nor when the facts at or below its `after` do not enable the activation item's family:
   # step 3 requires nothing of that family, so a repair under way, or a family never enabled,
   # can write its rows at or below `after` with no fact past it, and only a full read sees
-  # them.
+  # them. Nor a paged attempt's, which holds no events to extend: its retry pages again.
   defp retain(
          {:retry, :append_condition_failed} = answer,
          %__MODULE__{bounds: %{followup_query?: false}} = dispatch,
-         %Merged{} = merged,
+         %Merged{positions: nil} = merged,
          [%Read{} = read]
        ) do
     if activation_enabled?(dispatch, merged) do
@@ -823,12 +958,20 @@ defmodule Decree.Decision.Dispatch do
         command_tag: command_tag,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ deletion_counter(dispatch),
-      dispatch.narrow
+      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch),
+      read_narrow(dispatch)
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
   end
+
+  # A paged attempt's positions read, on its transaction's connection. It fetches no event, so
+  # it takes no `narrow:`; its pages do.
+  defp positions_only(%__MODULE__{paged_read: nil}), do: []
+  defp positions_only(%__MODULE__{paged_read: conn}), do: [positions_only: true] ++ conn
+
+  defp read_narrow(%__MODULE__{paged_read: nil, narrow: narrow}), do: narrow
+  defp read_narrow(%__MODULE__{}), do: nil
 
   # Every read of a dispatch, the second and an extension included, fetches each matched event
   # as the steps use it: its position, type and data, and its stream for a fold that decrypts,
@@ -861,6 +1004,15 @@ defmodule Decree.Decision.Dispatch do
 
   # Steps 4 and 5.
   defp fold(%__MODULE__{} = dispatch, %Merged{} = merged, reads, read_time, answers) do
+    with {:ok, state, fold_time} <- fold_timed(dispatch, merged, answers) do
+      telemetry_read(dispatch, merged, reads, read_time, fold_time)
+
+      {:ok, state}
+    end
+  end
+
+  # The same, answering `fold_time` with the state for the caller to emit.
+  defp fold_timed(%__MODULE__{} = dispatch, %Merged{} = merged, answers) do
     %__MODULE__{decision: decision} = dispatch
     started = System.monotonic_time()
 
@@ -869,9 +1021,7 @@ defmodule Decree.Decision.Dispatch do
     with {:ok, business_events, _answers} <- readable_events(dispatch, recorded, answers) do
       state = fold_read(dispatch, merged, recorded, business_events, decision.initial_state())
 
-      telemetry_read(dispatch, merged, reads, read_time, System.monotonic_time() - started)
-
-      {:ok, state}
+      {:ok, state, System.monotonic_time() - started}
     end
   end
 
@@ -1223,14 +1373,26 @@ defmodule Decree.Decision.Dispatch do
     within(dispatch, :probes, probes, limit)
   end
 
+  # Inside a paged attempt's transaction, a read over the bound answers what it needs to be
+  # refused, its `read_time` taken here, and `paged_cycle/2` refuses it, with the read event,
+  # the log and the alarm, once the transaction has given its connection back.
   defp within_events(%__MODULE__{bounds: %{max_events: limit}} = dispatch, merged, reads, started) do
-    matched = Read.matched_count(merged)
+    cond do
+      Read.matched_count(merged) <= limit ->
+        :ok
 
-    if matched > limit do
-      telemetry_read(dispatch, merged, reads, System.monotonic_time() - started, 0)
+      not is_nil(dispatch.paged_read) ->
+        {:too_many_events, merged, reads, System.monotonic_time() - started}
+
+      true ->
+        refuse_events(dispatch, merged, reads, System.monotonic_time() - started)
     end
+  end
 
-    within(dispatch, :events, matched, limit)
+  defp refuse_events(%__MODULE__{bounds: %{max_events: limit}} = dispatch, merged, reads, time) do
+    telemetry_read(dispatch, merged, reads, time, 0)
+
+    within(dispatch, :events, Read.matched_count(merged), limit)
   end
 
   defp within_batch(%__MODULE__{bounds: %{max_batch_events: limit}} = dispatch, events) do
@@ -1271,7 +1433,8 @@ defmodule Decree.Decision.Dispatch do
       application: dispatch.application,
       decision: named(dispatch),
       attempt: dispatch.attempt,
-      incremental: not is_nil(dispatch.extension)
+      incremental: not is_nil(dispatch.extension),
+      paged: dispatch.paged
     }
 
     :telemetry.execute(@read, incremental_read(dispatch, measurements), metadata)

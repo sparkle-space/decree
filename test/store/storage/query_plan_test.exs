@@ -177,6 +177,63 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     end
   end
 
+  # A decision's paged fold: its positions read is the positioned read's text with each fetch
+  # swapped for the bare check, so it must plan as that read does, and read no event; each
+  # page is the per-hit fetch, one probe per position.
+  describe "the paged fold's reads" do
+    setup :seed
+
+    test "the positions read groups by a sorted aggregate, gates its probes on `head`, and reads no event, in every form",
+         context do
+      %{plan_conn: conn} = context
+      items = [[tags: ["broad"]], [tags: ["tag-2"]]]
+
+      for counter <- [false, true], direction <- [:forward, :backward] do
+        label = inspect({counter, direction})
+        plan = explain_positions(context, items, direction, "tag-1", [1], [1], counter)
+
+        assert_sorted_grouping(plan, [1], label)
+        assert_head_gates_probes(plan, [1], label)
+        assert_no_seq_scan(plan, ["event_tags", "event_types", "stream_events"])
+        assert_live_event_check(plan)
+        assert_bare_check(plan)
+        assert_reads_no_event(plan, label)
+
+        # Not a cost: with every sort priced out, the grouping still cannot be hashed.
+        {:ok, priced} =
+          Postgrex.transaction(conn, fn tx ->
+            Postgrex.query!(tx, "SET LOCAL enable_sort = off", [])
+
+            explain_positions(
+              Map.put(context, :plan_conn, tx),
+              items,
+              direction,
+              "tag-1",
+              [1],
+              [1],
+              counter
+            )
+          end)
+
+        assert_sorted_grouping(priced, [1], label)
+        assert_reads_no_event(priced, label)
+      end
+    end
+
+    test "a page probes `stream_events` per position and sorts no wide row, narrow or wide",
+         context do
+      for size <- [10, 5_000], narrow <- [nil, :with_stream, :without_stream] do
+        label = inspect({size, narrow})
+        positions = Enum.to_list(1..@positions//div(@positions, size))
+        plan = explain_bodies(context, positions, narrow)
+
+        assert_no_seq_scan(plan, ["stream_events", "events", "event_tags", "event_types"])
+        assert_page_probe(plan, label)
+        assert_no_wide_sort(plan, label)
+      end
+    end
+  end
+
   # A gate's store before it grows: a few index facts and a few events per stream, each with
   # its own tags. The planner cannot see how few positions a read hits, so on a store this
   # small it would rather join whole tables than probe per hit. Each read must still probe.
@@ -243,6 +300,47 @@ defmodule Decree.Store.Storage.QueryPlanTest do
             assert_bare_check(plan)
             assert_hit_tags_joined_once(plan)
           end
+        end
+      end
+    end
+
+    # The paged fold's positions read, as a decision's paged attempt sends it, and a full page
+    # of its events, on the same small stores.
+    for {positions, facts} <- [{400, 8}, {2_000, 8}, {13_700, 8}, {13_700, 2_000}] do
+      @tag positions: positions, facts: facts
+      test "probes per hit for the paged fold's reads at #{positions} events, #{facts} facts",
+           context do
+        {items, command_tag, tag_items} = small_store_read(:decision)
+        position_items = [length(items) - 1]
+
+        for counter <- [false, true] do
+          plan =
+            explain_positions(
+              context,
+              items,
+              :forward,
+              command_tag,
+              tag_items,
+              position_items,
+              counter
+            )
+
+          assert_no_seq_scan(plan, ["stream_events", "events", "event_tags", "event_types"])
+          assert_bare_check(plan)
+          assert_hit_tags_joined_once(plan)
+          assert_index_on(plan, "ix_event_tags_position", ~s("position"))
+          assert_reads_no_event(plan, inspect(counter))
+        end
+
+        page = Enum.to_list(1..min(context.positions, 5_000))
+
+        for narrow <- [nil, :with_stream, :without_stream] do
+          plan = explain_bodies(context, page, narrow)
+
+          # `streams` is left out, as above: at 400 events a scan of it is cheaper.
+          assert_no_seq_scan(plan, ["stream_events", "events", "event_tags", "event_types"])
+          assert_page_probe(plan, inspect(narrow))
+          assert_no_wide_sort(plan, inspect(narrow))
         end
       end
     end
@@ -649,6 +747,62 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     plan
   end
 
+  # The paged fold's positions read, with the positioned read's parameters: the eleven, then
+  # the position items. VERBOSE, so `assert_no_wide_sort/2` and `assert_reads_no_event/2` see
+  # each node's output.
+  defp explain_positions(
+         context,
+         items,
+         direction,
+         command_tag,
+         tag_items,
+         position_items,
+         counter
+       ) do
+    %{plan_conn: conn, schema: schema} = context
+
+    %Query{} = query = compile(items)
+
+    statement =
+      schema
+      |> Reader.Query.read_positions_statement(direction, counter)
+      |> IO.iodata_to_binary()
+
+    bound = if direction == :forward, do: 0, else: 9_223_372_036_854_775_807
+
+    params = [
+      query.probe_items,
+      query.probe_tags,
+      query.probe_types,
+      query.rest_items,
+      query.rest_tags,
+      bound,
+      @count,
+      command_tag,
+      tag_items,
+      [],
+      [],
+      position_items
+    ]
+
+    %Postgrex.Result{rows: [[[%{"Plan" => plan}]]]} =
+      Postgrex.query!(conn, explain_prefix(true) <> statement, params)
+
+    plan
+  end
+
+  # A paged fold's page of `positions`, fetched in full when `narrow` is nil, or narrow with
+  # one wide type.
+  defp explain_bodies(%{plan_conn: conn, schema: schema}, positions, narrow) do
+    statement = schema |> Statements.read_bodies(narrow) |> IO.iodata_to_binary()
+    params = if narrow, do: [positions, ["type-1"]], else: [positions]
+
+    %Postgrex.Result{rows: [[[%{"Plan" => plan}]]]} =
+      Postgrex.query!(conn, explain_prefix(true) <> statement, params)
+
+    plan
+  end
+
   defp explain_prefix(true), do: "EXPLAIN (VERBOSE, FORMAT JSON) "
   defp explain_prefix(false), do: "EXPLAIN (FORMAT JSON) "
 
@@ -784,6 +938,35 @@ defmodule Decree.Store.Storage.QueryPlanTest do
           do: {type, node["Output"]}
 
     assert wide_sorts == [], label <> " " <> inspect(wide_sorts) <> "\n" <> summary(plan)
+  end
+
+  # The positions read fetches no event: no node reads `events`.
+  defp assert_reads_no_event(plan, label) do
+    reads = for %{"Relation Name" => "events"} = node <- nodes(plan), do: node["Node Type"]
+
+    assert reads == [], label <> " " <> inspect(reads) <> "\n" <> summary(plan)
+  end
+
+  # A page's fetch: `stream_events` is read only through `ix_stream_events`, each probe by
+  # `$all`'s stream and the position, as an index scan or a bitmap heap scan over one.
+  defp assert_page_probe(plan, label) do
+    reads =
+      for %{"Relation Name" => "stream_events"} = node <- nodes(plan), do: node["Node Type"]
+
+    conditions =
+      for %{"Index Name" => "ix_stream_events"} = node <- nodes(plan),
+          do: node["Index Cond"] || ""
+
+    assert reads != [] and
+             Enum.all?(reads, &(&1 in ["Index Scan", "Index Only Scan", "Bitmap Heap Scan"])) and
+             conditions != [] and
+             Enum.all?(
+               conditions,
+               &(&1 =~ "stream_id = 0" and &1 =~ ~r/stream_version = p\."position"/)
+             ),
+           label <>
+             " no per-position fetch: " <>
+             inspect({reads, conditions}) <> "\n" <> summary(plan)
   end
 
   # The tags of 2,000 facts are 2,000 rows. Joined as `hit_tags` by a nested loop on a join

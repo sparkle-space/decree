@@ -1,11 +1,14 @@
 defmodule Decree.Store.Streams.Stream do
   @moduledoc false
 
+  require Logger
+
   alias Decree.Store.{
     AppendCondition,
     AppendError,
     AppendResult,
     EventData,
+    LogTerms,
     Query,
     ReadResult,
     RecordedEvent,
@@ -21,6 +24,8 @@ defmodule Decree.Store.Streams.Stream do
   @max_bigint 9_223_372_036_854_775_807
 
   defguardp is_bigint(value) when is_integer(value) and abs(value) <= @max_bigint
+
+  @read_transaction "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
   def append_to_stream(conn, stream_uuid, expected_version, events, opts)
       when length(events) < 1000 do
@@ -229,11 +234,13 @@ defmodule Decree.Store.Streams.Stream do
     {direction, bound, opts} = pop_direction_and_bound(opts)
     {count, opts} = Keyword.pop(opts, :count)
     {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
+    {positions_only, opts} = Keyword.pop(opts, :positions_only, false)
     narrow = opts |> Keyword.fetch(:narrow) |> validate_narrow()
     opts = Keyword.delete(opts, :narrow)
 
     count = validate_count(count)
     counter = validate_deletion_counter(counter)
+    positions_only = validate_positions_only(positions_only, position_items)
 
     with {:ok, query} <- Query.compile(items),
          :ok <- validate_deletable(query, opts),
@@ -242,8 +249,92 @@ defmodule Decree.Store.Streams.Stream do
          :ok <- validate_item_indexes(position_items, length(items)) do
       opts = Keyword.merge(opts, position_items: position_items, deletion_counter: counter)
       opts = if narrow, do: Keyword.put(opts, :narrow, narrow), else: opts
+      opts = if positions_only, do: Keyword.put(opts, :positions_only, true), else: opts
 
       read_query_storage(conn, query, direction, bound, count, command_tag, tag_items, opts)
+    end
+  end
+
+  @doc false
+  # A paged fold's page: the events at `positions`, in their order, a position with no event
+  # absent, fetched and deserialized as a read's are, `narrow:` included: every type is asked,
+  # and an unknown one raises at the first.
+  def read_bodies(_conn, [], _opts), do: {:ok, []}
+
+  def read_bodies(conn, positions, opts) do
+    {serializer, opts} = Keyword.pop(opts, :serializer)
+    narrow = opts |> Keyword.fetch(:narrow) |> validate_narrow()
+    opts = Keyword.delete(opts, :narrow)
+    opts = if narrow, do: Keyword.put(opts, :narrow, narrow), else: opts
+
+    with :ok <- validate_positions(positions),
+         {:ok, events} <- Storage.read_bodies(conn, positions, opts) do
+      {:ok, deserialize_query_events(events, serializer, narrow)}
+    end
+  end
+
+  @doc false
+  # A paged fold's transaction: `fun` runs with `[conn: transaction]`, inside one transaction
+  # whose first statement makes it `REPEATABLE READ, READ ONLY`, so every read `fun` sends on
+  # that connection reads the snapshot its first read takes. Answers what `fun` answers. The
+  # transaction is rolled back, never committed: it writes nothing, and a rollback answers on
+  # a connection the pool has already taken back (below), where a commit would raise.
+  #
+  # `timeout` bounds the whole hold, not only each statement: DBConnection starts a deadline
+  # when the connection is checked out for the transaction, and when it passes the pool
+  # disconnects the connection, Postgres rolls the transaction back, and the next statement on
+  # it fails. The connection also goes back when the process holding it exits: a dispatch's
+  # task shut down on the dispatch's timeout, or one that crashed.
+  #
+  # The isolation statement is the transaction's first, and its error is answered as
+  # `{:error, message}`, with `fun` never run. Postgres refuses it after any query in the
+  # transaction, so `conn` already inside a transaction that has run one fails closed rather
+  # than read under another isolation. One inside a transaction that has run nothing would
+  # take it, and change that transaction, so the store's `read_transaction/2` takes no caller's
+  # connection: `conn` is its own pool.
+  #
+  # A connection the pool cannot check out answers `{:error, message}` and logs, as a read's
+  # `Postgrex.query/4` on the pool does, where `Postgrex.transaction/3` raises. A raise from
+  # `fun` is not caught.
+  def read_transaction(conn, fun, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+    begun = make_ref()
+
+    try do
+      conn
+      |> Postgrex.transaction(
+        fn transaction ->
+          Process.put(begun, true)
+
+          case Postgrex.query(transaction, @read_transaction, [], timeout: timeout) do
+            {:ok, _result} -> Postgrex.rollback(transaction, {:answered, fun.(conn: transaction)})
+            {:error, error} -> Postgrex.rollback(transaction, {:refused, error})
+          end
+        end,
+        timeout: timeout
+      )
+      |> case do
+        {:error, {:answered, answer}} -> answer
+        {:error, {:refused, error}} -> read_transaction_failed(error)
+        {:error, reason} -> read_transaction_failed(reason)
+      end
+    rescue
+      error in DBConnection.ConnectionError ->
+        if Process.get(begun),
+          do: reraise(error, __STACKTRACE__),
+          else: read_transaction_failed(error)
+    after
+      Process.delete(begun)
+    end
+  end
+
+  defp read_transaction_failed(error) do
+    Logger.warning("Failed to run a read transaction due to: " <> inspect(LogTerms.reduce(error)))
+
+    case error do
+      %Postgrex.Error{postgres: %{message: message}} -> {:error, message}
+      %DBConnection.ConnectionError{message: message} -> {:error, message}
+      reason -> {:error, reason}
     end
   end
 
@@ -856,6 +947,19 @@ defmodule Decree.Store.Streams.Stream do
       message:
         "expected `:narrow` to be `[stream: boolean, wide_types: [String.t()]]`, got: " <>
           inspect(invalid)
+  end
+
+  # `positions_only:` is internal, a paged fold's, and reads the positioned form alone.
+  defp validate_positions_only(false, _position_items), do: false
+  defp validate_positions_only(true, [_item | _items]), do: true
+
+  defp validate_positions_only(true, _position_items) do
+    raise ArgumentError, message: "expected `:positions_only` with `:position_items`"
+  end
+
+  defp validate_positions_only(invalid, _position_items) do
+    raise ArgumentError,
+      message: "expected `:positions_only` to be a boolean, got: " <> inspect(invalid)
   end
 
   # An empty page ends a stream, so a batch of nothing would end it at once.

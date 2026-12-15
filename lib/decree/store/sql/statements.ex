@@ -56,6 +56,8 @@ defmodule Decree.Store.Sql.Statements do
         {:query_subscription, [:schema]},
         {:read_query, [:schema, :positions, :order, :positioned, :counter, :narrow, :wide]},
         {:read_query_subscription, [:schema]},
+        {:read_positions, [:schema, :positions, :order, :counter]},
+        {:read_bodies, [:schema, :narrow]},
         {:read_tags, [:schema]}
       ] do
     file = Path.expand("statements/#{fun}.sql.eex", __DIR__)

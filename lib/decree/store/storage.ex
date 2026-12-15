@@ -55,6 +55,11 @@ defmodule Decree.Store.Storage do
   defdelegate read_tags(conn, positions, tag_kinds, event_types, opts), to: Reader
 
   @doc """
+  Read the events at the given `$all` positions, in their order, in one statement.
+  """
+  defdelegate read_bodies(conn, positions, opts), to: Reader
+
+  @doc """
   Get a `StreamInfo` struct for the stream identified by the `stream_uuid`.
   """
   defdelegate stream_info(conn, stream_uuid, opts), to: Stream

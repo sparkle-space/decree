@@ -139,10 +139,12 @@ defmodule Decree.EventStore do
 
   It takes no `narrow:`: every event is fetched in full, so an upcaster receives every key
   `Decree.Event.Upcaster` documents. `narrow:` in `opts` raises an `ArgumentError`, before any
-  statement.
+  statement. So does `positions_only:`, internal to a decision's paged fold: every match is
+  read with its event.
   """
   def read_query(application, items, opts \\ []) do
     refuse_narrow(opts)
+    refuse_positions_only(opts)
 
     query_read(application, items, opts)
   end
@@ -202,6 +204,80 @@ defmodule Decree.EventStore do
       not MapSet.member?(wide, type) and
         Decree.Event.Upcaster.impl_for(data) != Decree.Event.Upcaster.Any
     end)
+  end
+
+  @doc false
+  # Whether the application's store module takes a decision's paged fold: `positions_only:`,
+  # `read_bodies/2` and `read_transaction/2`, which a store module made with `use Decree.Store`
+  # defines and marks with `__paged_read__/0`. A decision with `paged_fold: true` on any other
+  # store module reads whole, with no transaction, as the narrow fetch reads in full there.
+  def paged_read?(application) do
+    {event_store, _name} = store(application)
+
+    Code.ensure_loaded?(event_store) and function_exported?(event_store, :__paged_read__, 0)
+  end
+
+  @doc false
+  # A paged fold's page: the events at `positions`, in their order, mapped and upcast as
+  # `read_query_narrow/4` answers a read's events, each fetch a
+  # `[:decree, :event_store, :read_bodies]` span whose metadata holds the number of
+  # positions asked. `opts` carries the transaction's `conn:`. A page fetched narrow whose events
+  # decode to a struct with an upcaster other than `Any` is dropped whole and fetched again
+  # without `narrow:`, under the same snapshot, as `read_query_narrow/4` does a read: two spans,
+  # the first stopping with no `error`.
+  def read_bodies_narrow(application, positions, opts, narrow) do
+    read =
+      if is_nil(narrow) do
+        mapped_bodies(application, positions, opts)
+      else
+        case mapped_bodies(application, positions, opts ++ [narrow: narrow]) do
+          {:ok, events} = read ->
+            if narrow_upcast?(events, Keyword.fetch!(narrow, :wide_types)),
+              do: mapped_bodies(application, positions, opts),
+              else: read
+
+          other ->
+            other
+        end
+      end
+
+    with {:ok, events} <- read do
+      upcast_opts = [additional_metadata: %{application: application}]
+
+      {:ok, Upcast.upcast_event_stream(events, upcast_opts)}
+    end
+  end
+
+  defp mapped_bodies(application, positions, opts) do
+    meta = %{application: application, positions: length(positions), opts: opts}
+
+    contained_span(:read_bodies, meta, fn ->
+      {event_store, name} = store(application)
+
+      with {:ok, events} <- event_store.read_bodies(positions, with_name(opts, name)) do
+        {:ok, Enum.map(events, &from_recorded_event/1)}
+      end
+    end)
+  end
+
+  @doc false
+  # A paged fold's transaction on the application's store: `fun` runs with `[conn: tx]`, to
+  # add to every read of the fold, in one `REPEATABLE READ, READ ONLY` transaction on the
+  # store's own pool, held no longer than the store's `timeout`. Answers what `fun` answers, or
+  # `{:error, reason}` when the transaction could not be begun as one.
+  def read_transaction(application, fun) do
+    {event_store, name} = store(application)
+
+    event_store.read_transaction(fun, name: name)
+  end
+
+  defp refuse_positions_only(opts) do
+    if Keyword.has_key?(opts, :positions_only) do
+      raise ArgumentError,
+        message:
+          "Decree.EventStore.read_query/3 takes no `:positions_only`: every match is read " <>
+            "with its event"
+    end
   end
 
   defp refuse_narrow(opts) do
