@@ -136,8 +136,78 @@ defmodule Decree.EventStore do
   the caller as it was raised, and no telemetry event holds it. The span never fires its
   exception event. A failure inside it stops it with `error` in the stop metadata, the kind
   alone: `:error`, `:exit` or `:throw`. A read that answered stops with no `error`.
+
+  It takes no `narrow:`: every event is fetched in full, so an upcaster receives every key
+  `Decree.Event.Upcaster` documents. `narrow:` in `opts` raises an `ArgumentError`, before any
+  statement.
   """
   def read_query(application, items, opts \\ []) do
+    refuse_narrow(opts)
+
+    query_read(application, items, opts)
+  end
+
+  @doc false
+  # A decision's or rule's read: `read_query/3`, with `narrow` from `narrow_option/1` passed to
+  # the store as `narrow:` when it is not nil. The span, the mapping and the upcast are
+  # `read_query/3`'s.
+  def read_query_narrow(application, items, opts, narrow) do
+    refuse_narrow(opts)
+
+    opts = if is_nil(narrow), do: opts, else: opts ++ [narrow: narrow]
+
+    query_read(application, items, opts)
+  end
+
+  defp refuse_narrow(opts) do
+    if Keyword.has_key?(opts, :narrow) do
+      raise ArgumentError,
+        message: "Decree.EventStore.read_query/3 takes no `:narrow`: every event is read in full"
+    end
+  end
+
+  @doc false
+  # The store's `narrow:` for a decision's or rule's read, or nil to fetch it in full. An
+  # event's row is fetched in full when its stored type has an upcaster other than `Any`, so
+  # every upcaster receives every key `Decree.Event.Upcaster` documents. `stream?` fetches every
+  # row's stream, for a fold that decrypts.
+  @spec narrow_option(boolean()) :: [stream: boolean(), wide_types: [String.t()]] | nil
+  def narrow_option(stream?) do
+    narrow_option(
+      Decree.Event.Upcaster.__protocol__(:impls),
+      TypeProvider.type_provider(),
+      stream?
+    )
+  end
+
+  @doc false
+  # The same from `impls`, what `Decree.Event.Upcaster.__protocol__(:impls)` answers, and the
+  # type provider. Nil unless the list of wide types is exact: the protocol is consolidated, the
+  # type provider stores one type per module, and every implementation but `Any` is a struct
+  # module that loads. An implementation whose stored type is not known is never skipped,
+  # since its events would be fetched narrow.
+  @spec narrow_option(:not_consolidated | {:consolidated, [module()]}, module(), boolean()) ::
+          [stream: boolean(), wide_types: [String.t()]] | nil
+  def narrow_option({:consolidated, impls}, Decree.Serialization.ModuleNameTypeProvider, stream?)
+      when is_boolean(stream?) do
+    impls
+    |> Enum.reject(&(&1 == Any))
+    |> Enum.reduce_while([], fn module, types ->
+      if Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0),
+        do:
+          {:cont,
+           [Decree.Serialization.ModuleNameTypeProvider.to_string(module.__struct__()) | types]},
+        else: {:halt, nil}
+    end)
+    |> case do
+      nil -> nil
+      types -> [stream: stream?, wide_types: types |> Enum.uniq() |> Enum.sort()]
+    end
+  end
+
+  def narrow_option(_impls, _type_provider, _stream?), do: nil
+
+  defp query_read(application, items, opts) do
     meta = %{application: application, items: items, opts: opts}
 
     read =

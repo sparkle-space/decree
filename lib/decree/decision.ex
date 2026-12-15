@@ -203,6 +203,13 @@ defmodule Decree.Decision do
   between the two reads included, fails the append if it matches, and any index fact does,
   whatever family it names.
 
+  A read fetches of each matched event what the steps use: its type and data, and its stream
+  when the decision lists events to decrypt. An event whose stored type implements
+  `Decree.Event.Upcaster` is fetched in full, so its upcaster receives every key that protocol
+  documents; the metadata, the stream version, the ids and `created_at` of any other event are
+  not fetched. The read takes those types from the consolidated protocol, with the default type
+  provider; otherwise every event is fetched in full.
+
   ## What decide answers
 
     - an event or a list of events, appended to the route's stream.

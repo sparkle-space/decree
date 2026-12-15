@@ -46,6 +46,13 @@ defprotocol Decree.Event.Upcaster do
   These key/value metadata pairs will use atom keys to differentiate them from
   the user provided metadata which uses string keys.
 
+  A `Decree.Decision`'s or a `Decree.Decision.Rule`'s read fetches every key above for an
+  event whose stored type implements this protocol. Of any other event it does not fetch the
+  metadata, the stream version, the two ids or `created_at`, nor the stream unless its fold
+  decrypts: only an upcaster could see them.
+  The read knows the types from the consolidated protocol, with the default type provider;
+  otherwise it fetches every event in full.
+
   """
 
   @fallback_to_any true

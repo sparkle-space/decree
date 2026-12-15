@@ -11,6 +11,7 @@ defmodule Decree.Store.Streams.Stream do
     RecordedEvent,
     Storage,
     TagIndex,
+    UnknownEventTypeError,
     UUID
   }
 
@@ -228,6 +229,8 @@ defmodule Decree.Store.Streams.Stream do
     {direction, bound, opts} = pop_direction_and_bound(opts)
     {count, opts} = Keyword.pop(opts, :count)
     {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
+    narrow = opts |> Keyword.fetch(:narrow) |> validate_narrow()
+    opts = Keyword.delete(opts, :narrow)
 
     count = validate_count(count)
     counter = validate_deletion_counter(counter)
@@ -238,6 +241,7 @@ defmodule Decree.Store.Streams.Stream do
          :ok <- validate_item_indexes(tag_items, length(items)),
          :ok <- validate_item_indexes(position_items, length(items)) do
       opts = Keyword.merge(opts, position_items: position_items, deletion_counter: counter)
+      opts = if narrow, do: Keyword.put(opts, :narrow, narrow), else: opts
 
       read_query_storage(conn, query, direction, bound, count, command_tag, tag_items, opts)
     end
@@ -721,11 +725,36 @@ defmodule Decree.Store.Streams.Stream do
 
   defp read_query_storage(conn, query, direction, bound, count, command_tag, tag_items, opts) do
     {serializer, opts} = Keyword.pop(opts, :serializer)
+    narrow = Keyword.get(opts, :narrow)
 
     with {:ok, %ReadResult{events: events} = result} <-
            Storage.read_query(conn, query, direction, bound, count, command_tag, tag_items, opts) do
-      {:ok, %ReadResult{result | events: deserialize_recorded_events(events, serializer)}}
+      {:ok, %ReadResult{result | events: deserialize_query_events(events, serializer, narrow)}}
     end
+  end
+
+  defp deserialize_query_events(events, serializer, nil),
+    do: deserialize_recorded_events(events, serializer)
+
+  # A row of a wide type was fetched in full, and is deserialized exactly as without `narrow:`.
+  # Any other row has no metadata to deserialize, so only its data is. Every row's type is
+  # asked, in order, so an unknown one raises at the first, as `RecordedEvent.deserialize/2`
+  # raises it.
+  defp deserialize_query_events(events, serializer, {_stream?, wide_types}) do
+    wide = MapSet.new(wide_types)
+
+    Enum.map(events, fn %RecordedEvent{event_type: type, event_number: number} = event ->
+      cond do
+        MapSet.member?(wide, type) ->
+          RecordedEvent.deserialize(event, serializer)
+
+        RecordedEvent.known_type?(serializer, type) ->
+          %RecordedEvent{event | data: serializer.deserialize(event.data, type: type)}
+
+        true ->
+          raise UnknownEventTypeError, type: type, event_number: number
+      end
+    end)
   end
 
   defp stream_query_storage(conn, query, direction, bound, opts) do
@@ -798,6 +827,35 @@ defmodule Decree.Store.Streams.Stream do
   defp validate_deletion_counter(invalid) do
     raise ArgumentError,
       message: "expected `:deletion_counter` to be a boolean, got: " <> inspect(invalid)
+  end
+
+  # `narrow:` is `[stream: boolean, wide_types: [String.t()]]`, its two keys in any order, and
+  # is answered as `{stream?, wide_types}`, or nil when it is not given. Anything else raises
+  # before any statement, as an invalid `deletion_counter:` does.
+  defp validate_narrow(:error), do: nil
+
+  defp validate_narrow({:ok, narrow} = given) do
+    with true <- Keyword.keyword?(narrow),
+         [:stream, :wide_types] <- narrow |> Keyword.keys() |> Enum.sort(),
+         stream when is_boolean(stream) <- Keyword.fetch!(narrow, :stream),
+         wide_types = Keyword.fetch!(narrow, :wide_types),
+         true <- types?(wide_types) do
+      {stream, wide_types}
+    else
+      _invalid -> invalid_narrow(given)
+    end
+  end
+
+  # Walked by hand because an improper list must answer, not raise.
+  defp types?([]), do: true
+  defp types?([type | types]) when is_binary(type), do: types?(types)
+  defp types?(_types), do: false
+
+  defp invalid_narrow({:ok, invalid}) do
+    raise ArgumentError,
+      message:
+        "expected `:narrow` to be `[stream: boolean, wide_types: [String.t()]]`, got: " <>
+          inspect(invalid)
   end
 
   # An empty page ends a stream, so a batch of nothing would end it at once.
