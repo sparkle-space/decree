@@ -453,8 +453,8 @@ defmodule Decree.Store do
   delete and every `c:delete_stream_tags/3` call raises by one, in the delete's own
   transaction, so the counter and the deleted rows become visible together. A tag deletion
   raises it even when it deletes no row, and a reset raises it too; a soft delete does not,
-  since no read filters on it. Nothing lowers it, so within a store's life a value read
-  earlier and equal to the current one means no hard delete, tag deletion or reset has
+  since no read filters on it. Nothing lowers it but a restore, so between restores a value
+  read earlier and equal to the current one means no hard delete, tag deletion or reset has
   committed since. It counts the deletes these functions make, a personal-field key stream's
   hard delete among them, and nothing else: a host's own SQL on the store's tables, such as a
   repair writing tag rows or a delete of rows no query names, does not move it. Nor does a
@@ -503,12 +503,16 @@ defmodule Decree.Store do
       equal the one the kept read saw.
 
   Stopping the instances ends every dispatch in flight, every read a retry keeps and every
-  aggregate's state, so none of them outlives the restore. This holds for any restore that
-  replaces the store's events. A logical restore (`pg_restore`, or `psql` with a plain dump)
-  runs over its own connection and ends none of the application's, so nothing interrupts the
-  application at all. A restore that restarts the server ends the application's connections
-  but not its processes: they keep what they read, and the pool opens new connections for
-  them.
+  aggregate's state, so none of them outlives the restore. It does not end what a caller keeps
+  outside those processes: an `after` or an expected version it stored, or an append it
+  prepared and queued, survives the stop. Discard it, and read again from the restored store
+  before appending.
+
+  The rule holds for any restore that replaces the store's events. A logical restore
+  (`pg_restore`, or `psql` with a plain dump) runs over its own connection and ends none of
+  the application's, so nothing interrupts the application at all. A restore that restarts
+  the server ends the application's connections but not its processes: they keep what they
+  read, and the pool opens new connections for them.
 
   """
 
