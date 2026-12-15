@@ -33,22 +33,22 @@ defmodule Decree.Store.Storage.ReadQueryNarrowTest do
   # None, some and all of the matched events' types.
   @wide [[], ["paid"], ["placed", "paid", "fact", "noted"]]
 
-  # The sha256 of each render without `narrow:`, from decree 0.10.0's
-  # `Reader.Query.read_query_statement/4` with the schema "public":
+  # The sha256 of each render without `narrow:`, from `Reader.Query.read_query_statement/4`
+  # with the schema "public", since the read sorts positions, not wide rows:
   # `{positioned, direction, counter}`.
   @released_renders %{
     {false, :forward, false} =>
-      "81ec4da56739a245d5e75c8bc97c0ff6469f67fbfb370b58353fe9c894fffd7f",
-    {false, :forward, true} => "4f16f7e964d43ce8e4b050b31eac1ff6df1b8c8914409e66c7eb8488a1fe0e9b",
+      "abb63b3f6470793783ea3748c27494a6cb6a98eb83db44fd8d529579abde3275",
+    {false, :forward, true} => "cc72410f1748785ec1780117e4c5945caab6dc586901b193a9dcaf00ab37ba22",
     {false, :backward, false} =>
-      "953c14c25b4c7354b349d018a1720bb3c06b10f0253be9ef63a92827f2a664df",
+      "d690f3e87dad753c64612a95e2057f407b097ad4a0171a91c0bd4516c326ef91",
     {false, :backward, true} =>
-      "c9070c736cd480410c7ee8588024901dc3f9bbbc7b24bd6353746d8e0da039ae",
-    {true, :forward, false} => "dbc035bf00a25b706b2f903aba529411ec0e0cc29dd1422e7105458a13c42251",
-    {true, :forward, true} => "78dc83ddd5eeaa127d94716e555e442039d3b00797aaf9ca4fd96dc47fa9e2c9",
+      "5c06bca90c4f10c5b26df48d2600a8f7893fe1992dc6535fd644a652388cb01e",
+    {true, :forward, false} => "3e8da741c52877d5ed716841ca734dd3f5b8cd30d68123669e99418bdde436c8",
+    {true, :forward, true} => "695c8ad56cfd227c4bc6ab6a0ffb550e5fd249bc13ea9fc13211c1c828245535",
     {true, :backward, false} =>
-      "925f5219a4d7529e3d8a3177c503cd74010589bd315d86c9bdebe33f0dfc5cba",
-    {true, :backward, true} => "40e106817b49df0862487b8fbd5d71d2e6d14eac773d129a422bc4bc6e22f66b"
+      "0a76f87845d0a90f6456ceda51786a6295196048ad9c94ca00cc41300e5c602a",
+    {true, :backward, true} => "35272b02a7e2a8c4da170388f7a5e7404697d5e7fcb7601c9660b12238022497"
   }
 
   defmodule KnownSerializer do
