@@ -55,6 +55,10 @@ defprotocol Decree.Event.Upcaster do
   `Decree.Serialization.JsonDecoder`, to a struct that implements this protocol, the read is
   done again in full and only that answer is upcast.
 
+  An implementation must not read the store when a `Decree.Decision` declared with
+  `paged_fold: true` reads its type: it then runs while the attempt holds its connection (see
+  "Paged fold" in `Decree.Decision`).
+
   """
 
   @fallback_to_any true

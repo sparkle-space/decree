@@ -46,7 +46,8 @@ defmodule Decree.Decision.Read do
     # `deletion_counter` is the store's deletion counter as the latest read answered it (the
     # first read's, until `extend/2` moves it to the extension's), nil when it read none.
     # `positions` is a paged fold's: its one read's matches that have an event, in order, with
-    # `events` empty until a page is read (`Decree.Decision.Dispatch`); nil on any other read.
+    # `events` always `[]`, since the fold reads each page's events, folds them and drops them,
+    # and never writes them here (`Decree.Decision.Dispatch`); nil on any other read.
     defstruct [
       :events,
       :after,

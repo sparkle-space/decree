@@ -529,6 +529,13 @@ defmodule Decree.Decision.Dispatch do
   # down on the dispatch's timeout or crashed. Nothing in steps 1 to 5 checks out another
   # connection: the fold decrypts nothing (the build refuses `paged_fold: true` beside a
   # `@personal_fold` that lists an event), so it looks no key up.
+  #
+  # `[:decree, :decision, :read]`, and a refusal on `max_events` with its log and its
+  # `[:decree, :decision, :refused]`, are emitted after the transaction has given its
+  # connection back, as a whole read emits them holding none, so a handler on them may read
+  # the store. Their measurements are taken inside it, so they are a whole read's. The store's
+  # own spans, the positions read's and each page's, stop inside it, as a read sent with a
+  # caller's `conn:` inside a transaction stops its span there.
   defp paged_cycle(%__MODULE__{} = dispatch, started) do
     with {:ok, read} <- first_read(dispatch) do
       dispatch.application
@@ -538,8 +545,12 @@ defmodule Decree.Decision.Dispatch do
         |> paged_reads(read, started)
       end)
       |> case do
-        {:folded, merged, reads, tags, state} ->
+        {:folded, merged, reads, tags, state, read_time, fold_time} ->
+          telemetry_read(dispatch, merged, reads, read_time, fold_time)
           decide_folded(dispatch, merged, reads, tags, state)
+
+        {:too_many_events, merged, reads, read_time} ->
+          refuse_events(dispatch, merged, reads, read_time)
 
         answer ->
           answer
@@ -547,14 +558,15 @@ defmodule Decree.Decision.Dispatch do
     end
   end
 
-  # Steps 1 to 5 inside the transaction.
+  # Steps 1 to 5 inside the transaction. Answers the read's and the fold's times with the
+  # folded state, for `paged_cycle/2` to emit.
   defp paged_reads(%__MODULE__{} = dispatch, read, started) do
     case reads(dispatch, {:ok, read}, started) do
       {:ok, merged, reads, answers, tags} ->
         read_time = System.monotonic_time() - started
 
-        with {:ok, state} <- paged_fold(dispatch, merged, reads, read_time, answers) do
-          {:folded, merged, reads, tags, state}
+        with {:ok, state, fold_time} <- paged_fold(dispatch, merged, answers) do
+          {:folded, merged, reads, tags, state, read_time, fold_time}
         end
 
       answer ->
@@ -565,19 +577,13 @@ defmodule Decree.Decision.Dispatch do
   # Steps 4 and 5 a page at a time, in position order. Every position the read answered with
   # an event is read, as a whole read reads every matched event, so an unknown type refuses as
   # it does there, and only the decision's own are folded. A page's events are dropped once
-  # folded. `read_time` is the positions read and its checks, and `fold_time` the paging, its
-  # page reads included. A read that answered no positions, which only a store reading the
-  # positioned form whole would, folds as a whole read does.
-  defp paged_fold(
-         %__MODULE__{} = dispatch,
-         %Merged{positions: nil} = merged,
-         reads,
-         time,
-         answers
-       ),
-       do: fold(dispatch, merged, reads, time, answers)
+  # folded. Answers the state and `fold_time`, the paging, its page reads included. A read that
+  # answered no positions, which only a store reading the positioned form whole would, folds
+  # as a whole read does.
+  defp paged_fold(%__MODULE__{} = dispatch, %Merged{positions: nil} = merged, answers),
+    do: fold_timed(dispatch, merged, answers)
 
-  defp paged_fold(%__MODULE__{} = dispatch, %Merged{} = merged, reads, read_time, answers) do
+  defp paged_fold(%__MODULE__{} = dispatch, %Merged{} = merged, answers) do
     started = System.monotonic_time()
     business = merged |> Read.business_positions() |> MapSet.new()
 
@@ -595,13 +601,8 @@ defmodule Decree.Decision.Dispatch do
       end
     end)
     |> case do
-      {:ok, state, _answers} ->
-        telemetry_read(dispatch, merged, reads, read_time, System.monotonic_time() - started)
-
-        {:ok, state}
-
-      error ->
-        error
+      {:ok, state, _answers} -> {:ok, state, System.monotonic_time() - started}
+      error -> error
     end
   end
 
@@ -1003,6 +1004,15 @@ defmodule Decree.Decision.Dispatch do
 
   # Steps 4 and 5.
   defp fold(%__MODULE__{} = dispatch, %Merged{} = merged, reads, read_time, answers) do
+    with {:ok, state, fold_time} <- fold_timed(dispatch, merged, answers) do
+      telemetry_read(dispatch, merged, reads, read_time, fold_time)
+
+      {:ok, state}
+    end
+  end
+
+  # The same, answering `fold_time` with the state for the caller to emit.
+  defp fold_timed(%__MODULE__{} = dispatch, %Merged{} = merged, answers) do
     %__MODULE__{decision: decision} = dispatch
     started = System.monotonic_time()
 
@@ -1011,9 +1021,7 @@ defmodule Decree.Decision.Dispatch do
     with {:ok, business_events, _answers} <- readable_events(dispatch, recorded, answers) do
       state = fold_read(dispatch, merged, recorded, business_events, decision.initial_state())
 
-      telemetry_read(dispatch, merged, reads, read_time, System.monotonic_time() - started)
-
-      {:ok, state}
+      {:ok, state, System.monotonic_time() - started}
     end
   end
 
@@ -1365,14 +1373,26 @@ defmodule Decree.Decision.Dispatch do
     within(dispatch, :probes, probes, limit)
   end
 
+  # Inside a paged attempt's transaction, a read over the bound answers what it needs to be
+  # refused, its `read_time` taken here, and `paged_cycle/2` refuses it, with the read event,
+  # the log and the alarm, once the transaction has given its connection back.
   defp within_events(%__MODULE__{bounds: %{max_events: limit}} = dispatch, merged, reads, started) do
-    matched = Read.matched_count(merged)
+    cond do
+      Read.matched_count(merged) <= limit ->
+        :ok
 
-    if matched > limit do
-      telemetry_read(dispatch, merged, reads, System.monotonic_time() - started, 0)
+      not is_nil(dispatch.paged_read) ->
+        {:too_many_events, merged, reads, System.monotonic_time() - started}
+
+      true ->
+        refuse_events(dispatch, merged, reads, System.monotonic_time() - started)
     end
+  end
 
-    within(dispatch, :events, matched, limit)
+  defp refuse_events(%__MODULE__{bounds: %{max_events: limit}} = dispatch, merged, reads, time) do
+    telemetry_read(dispatch, merged, reads, time, 0)
+
+    within(dispatch, :events, Read.matched_count(merged), limit)
   end
 
   defp within_batch(%__MODULE__{bounds: %{max_batch_events: limit}} = dispatch, events) do
