@@ -623,13 +623,17 @@ defmodule Decree.Decision do
       state is on none of these.
     - `[:decree, :event_store, :read_query]`, a span per read, covering the store's answer,
       its deserializing and mapping included, and not the upcast, which runs after it stops.
+      A read whose event, fetched without its metadata, decodes to a struct with an upcaster
+      is sent again in full: two spans, the first stopping with no `error` and its answer
+      dropped.
       Its exception event never fires: a failure inside it stops it with `error` in the stop
       metadata, the kind alone (`:error`, `:exit` or `:throw`), and is raised again after. A
       read that answered stops with no `error`. Either failure reaches the span above as
       "Answers" says.
     - `[:decree, :decision, :read]`, once per completed read cycle, one refused on
       `max_events` included, and none for one refused at step 3. Measurements `items`, `probes`, `matched_events`, `read_time`
-      and `fold_time`, the last two in native units, `fold_time` 0 when refused.
+      and `fold_time`, the last two in native units, `fold_time` 0 when refused. A read sent
+      again in full (above) is in its `read_time` with the first.
       `matched_events` is what `max_events` counts, so no fact only the index item matched.
       Metadata `application`, `decision`, `attempt` and `incremental`, `true` on an attempt
       that extended a kept read and `false` on every other. On such an attempt

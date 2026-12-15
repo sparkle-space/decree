@@ -157,7 +157,9 @@ defmodule Decree.EventStore do
   # an event fetched narrow decodes to a struct with an upcaster other than `Any`, the answer is
   # dropped whole and the read done again without `narrow:`, so every upcaster still receives
   # every key `Decree.Event.Upcaster` documents. The two answers never mix: the one upcast is
-  # one statement's, from one snapshot.
+  # one statement's, from one snapshot. The read done again is a second
+  # `[:decree, :event_store, :read_query]` span; the first stops with no `error`, its answer
+  # dropped, and a decision's `read_time` covers both statements.
   def read_query_narrow(application, items, opts, nil) do
     refuse_narrow(opts)
 
@@ -223,18 +225,9 @@ defmodule Decree.EventStore do
           [stream: boolean(), wide_types: [String.t()]] | nil
   def narrow_option({:consolidated, impls}, Decree.Serialization.ModuleNameTypeProvider, stream?)
       when is_boolean(stream?) do
-    impls
-    |> Enum.reject(&(&1 == Any))
-    |> Enum.reduce_while([], fn module, types ->
-      if Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0),
-        do:
-          {:cont,
-           [Decree.Serialization.ModuleNameTypeProvider.to_string(module.__struct__()) | types]},
-        else: {:halt, nil}
-    end)
-    |> case do
-      nil -> nil
-      types -> [stream: stream?, wide_types: types |> Enum.uniq() |> Enum.sort()]
+    case upcaster_stored_types(impls) do
+      {types, true} -> [stream: stream?, wide_types: types |> Enum.uniq() |> Enum.sort()]
+      {_types, false} -> nil
     end
   end
 
@@ -519,7 +512,10 @@ defmodule Decree.EventStore do
          :ok <- module_name_type_provider() do
       case Decree.Event.Upcaster.__protocol__(:impls) do
         {:consolidated, impls} ->
-          {:ok, Enum.uniq(types ++ upcaster_types(impls))}
+          # A query subscription skips an implementation that is not a loadable struct module.
+          {upcaster_types, _all_structs?} = upcaster_stored_types(impls)
+
+          {:ok, Enum.uniq(types ++ upcaster_types)}
 
         :not_consolidated ->
           Logger.warning(
@@ -568,14 +564,25 @@ defmodule Decree.EventStore do
       else: {:error, :unsupported_type_provider}
   end
 
-  # The stored type of each upcaster implemented for a struct. Protocol dispatch is by the
-  # stored struct, so a type-changing upcaster's source is one of these.
-  defp upcaster_types(impls) do
-    for module <- impls,
-        module != Any,
-        Code.ensure_loaded?(module),
-        function_exported?(module, :__struct__, 0),
-        do: TypeProvider.to_string(module.__struct__())
+  # The stored type of each upcaster implemented for a struct, in `impls`' order, and whether
+  # every implementation but `Any` is a struct module that loads. Protocol dispatch is by the
+  # stored struct, so a type-changing upcaster's source is one of these. Both callers require
+  # `Decree.Serialization.ModuleNameTypeProvider`, so a module's stored type is its name. A
+  # query subscription takes the types and skips an implementation that is not a loadable
+  # struct; `narrow_option/3` fetches every event in full when there is one.
+  defp upcaster_stored_types(impls) do
+    {types, all_structs?} =
+      impls
+      |> Enum.reject(&(&1 == Any))
+      |> Enum.reduce({[], true}, fn module, {types, all_structs?} ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0),
+          do:
+            {[Decree.Serialization.ModuleNameTypeProvider.to_string(module.__struct__()) | types],
+             all_structs?},
+          else: {types, false}
+      end)
+
+    {Enum.reverse(types), all_structs?}
   end
 
   @doc """

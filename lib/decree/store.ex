@@ -537,7 +537,6 @@ defmodule Decree.Store do
           | {:tag_items, [non_neg_integer()]}
           | {:position_items, [non_neg_integer()]}
           | {:deletion_counter, boolean()}
-          | {:narrow, [stream: boolean(), wide_types: [String.t()]]}
   @type stream_query_option ::
           option
           | {:from, integer()}
@@ -738,11 +737,19 @@ defmodule Decree.Store do
       ]
       @accepted_overrides_stream_query [:direction, :from]
 
+      # `narrow:` is internal, and not part of `c:Decree.Store.read_query/2`'s contract or of
+      # `t:read_query_option/0`: `Decree.EventStore.read_query_narrow/4` sends it for a
+      # decision's or rule's read, and it may change. It is taken from the call's own options
+      # only, never from the store's configuration, so a read that names none is in full.
       def read_query(items, opts \\ []) do
         overrides = Keyword.take(opts, @accepted_overrides_read_query)
         {conn, opts} = parse_opts(opts)
 
-        opts = opts |> Keyword.merge(overrides) |> Keyword.put_new(:count, @default_count)
+        opts =
+          opts
+          |> Keyword.delete(:narrow)
+          |> Keyword.merge(overrides)
+          |> Keyword.put_new(:count, @default_count)
 
         Stream.read_query(conn, items, opts)
       end
@@ -1498,16 +1505,6 @@ defmodule Decree.Store do
         store migration 1.13.0 has not reached, fails the read with Postgres's
         `undefined_table` error. Defaults to `false`, which reads no counter, sends the
         statement it always sent, and answers `deletion_counter: nil`.
-      - `narrow` `[stream: boolean, wide_types: [String.t()]]`, to fetch every column of an
-        event only when its stored type is one of `wide_types`. Of any other matched event
-        the read fetches its id, type and data, and with `stream: true` its stream's uuid;
-        its `stream_uuid` (with `stream: false`), `stream_version`, `correlation_id`,
-        `causation_id`, `metadata` and `created_at` are then nil, and its metadata is not
-        deserialized. An event of a wide type is answered as without the option. Matches,
-        order, `after`, `command_stamps`, `matched_items`, `tags`, the deletion counter and an
-        unknown type's error are the same, in the same statement and snapshot. Without the
-        option the read sends the statement it always sent. The two keys may come in any
-        order.
       - `name` the name of the event store if provided to `start_link/1`.
       - `conn` an existing Postgrex connection or transaction to read through.
       - `timeout` an optional timeout for the database query, in milliseconds.
@@ -1519,8 +1516,8 @@ defmodule Decree.Store do
   `command_tag` no item names, or `tag_items` or `position_items` that is anything but a
   list of indexes of the query's items, answers `{:error, :invalid_query}`: none of these
   sends anything to the database. An invalid
-  `direction`, `from` or `count`, a `deletion_counter` that is not a boolean, or a `narrow`
-  of any other shape, raises an `ArgumentError`.
+  `direction`, `from` or `count`, or a `deletion_counter` that is not a boolean, raises an
+  `ArgumentError`.
   """
   @callback read_query(items :: [Decree.Store.Query.item()], opts :: [read_query_option]) ::
               {:ok, Decree.Store.ReadResult.t()}
