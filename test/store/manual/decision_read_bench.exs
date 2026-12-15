@@ -63,7 +63,9 @@
 #           other with the entity tag; both match the same `--broad-matched` events.
 #   contend - per size N in `--contend-sizes` and K in `--contend-k`, K processes each run
 #           `--contend-dispatches` dispatches back to back on one entity of N events, through a
-#           decision whose own event matches its item: answers, attempts and latency. Per
+#           decision whose own event matches its item: answers, attempts and latency. Each block
+#           (round, size, K and arm) seeds an entity of its own, so none reads what an earlier
+#           one appended, and the arms alternate which runs first across rounds and levels. Per
 #           dispatch: its answer, wall time and attempts, and, from a release that reports them on
 #           the execute span's stop, how many attempts extended the read a failed attempt kept
 #           (`incremental`), how many read in full (`full`) and how many kept a read but fell back
@@ -95,6 +97,7 @@
 #                               whose own event matches its item
 #   --contend-dispatches 10     dispatches each of the K runs back to back
 #   --contend-arms base         the contend run's arms (default: base; also paged)
+#   --contend-rounds 1          how many times the contend run repeats its blocks
 #   --bystander-rate 20         the unrelated writer's appends per second
 #   --refuse-size N             the entity the refuse run reads (default: the largest size)
 #   --broad-sizes 10000,100000  events under the broad group tag
@@ -498,6 +501,7 @@ defmodule Bench do
           contend_sizes: :string,
           contend_k: :string,
           contend_dispatches: :integer,
+          contend_rounds: :integer,
           contend_arms: :string,
           password_file: :string,
           out: :string,
@@ -555,6 +559,7 @@ defmodule Bench do
       contend_sizes: contend_sizes,
       contend_k: ints.(:contend_k, [2, 4, 8]),
       contend_dispatches: Keyword.get(opts, :contend_dispatches, 10),
+      contend_rounds: Keyword.get(opts, :contend_rounds, 1),
       contend_arms:
         case opts[:contend_arms] do
           nil -> [:base]
@@ -1407,10 +1412,16 @@ defmodule Bench do
     latency(Task.await(task, :infinity))
   end
 
-  def contend_run(opts, entities) do
-    for n <- opts.contend_sizes, k <- opts.contend_k, arm <- opts.contend_arms do
-      entity = Map.fetch!(entities, n)
-      run = {:contend, n, k, arm}
+  def contend_run(opts, body) do
+    for round <- 1..opts.contend_rounds,
+        n <- opts.contend_sizes,
+        {k, k_index} <- Enum.with_index(opts.contend_k),
+        arm <- contend_arm_order(opts.contend_arms, round + k_index) do
+      # Each block folds an entity of its own, seeded with the same `n` events, so no arm or
+      # level reads what an earlier one appended.
+      entity = UUID.uuid4()
+      seed_entity!(entity, n, opts.batch, body)
+      run = {:contend, round, n, k, arm}
       module = if arm == :paged, do: Bench.ContendPaged, else: Bench.Contend
       set_run(run)
       started = System.monotonic_time()
@@ -1453,6 +1464,7 @@ defmodule Bench do
       pages = for {[:decree, :event_store, :read_bodies, :stop], _m, _} <- rows, do: 1
 
       row = %{
+        round: round,
         size: n,
         k: k,
         arm: arm,
@@ -1472,10 +1484,19 @@ defmodule Bench do
         ok_per_s: Float.round(oks * 1_000_000 / max(elapsed, 1), 2)
       }
 
-      IO.puts("  contend size #{n} k #{k} #{arm}: #{inspect(Map.delete(row, :per_dispatch))}")
+      IO.puts(
+        "  contend round #{round} size #{n} k #{k} #{arm}: " <>
+          inspect(Map.delete(row, :per_dispatch))
+      )
+
       row
     end
   end
+
+  # The arms in the given order on an odd step and reversed on an even one, so across rounds
+  # and levels each arm runs first as often as the other.
+  defp contend_arm_order(arms, step) when rem(step, 2) == 1, do: arms
+  defp contend_arm_order(arms, _step), do: Enum.reverse(arms)
 
   def plans_run(config, opts, entities, small_entity, broads) do
     db = config[:database]
@@ -1691,7 +1712,6 @@ defmodule Bench do
           Enum.uniq(
             opts.sizes ++
               opts.hot_sizes ++
-              if(:contend in opts.runs, do: opts.contend_sizes, else: []) ++
               if(:refuse in opts.runs, do: [opts.refuse_size], else: [])
           )
 
@@ -1781,7 +1801,7 @@ defmodule Bench do
     results =
       if :contend in opts.runs do
         IO.puts("\nRUN contend")
-        Map.put(results, :contend, contend_run(opts, entities))
+        Map.put(results, :contend, contend_run(opts, body))
       else
         results
       end
