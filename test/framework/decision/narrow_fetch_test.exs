@@ -218,6 +218,21 @@ defmodule Decree.NarrowFetchFixtures do
     def init(config), do: {:ok, Decree.FrameworkStorage.name_event_store(config)}
   end
 
+  # An application whose event store's configuration names `narrow:`, which no read takes.
+  defmodule ConfiguredApp do
+    @moduledoc false
+
+    use Decree.Application,
+      otp_app: :decree,
+      event_store: [
+        event_store: Decree.FrameworkEventStore,
+        narrow: [stream: false, wide_types: []]
+      ],
+      registry: :local
+
+    def init(config), do: {:ok, Decree.FrameworkStorage.name_event_store(config)}
+  end
+
   defmodule OtherTypeProvider do
     @moduledoc false
     @behaviour Decree.EventStore.TypeProvider
@@ -545,6 +560,34 @@ defmodule Decree.Decision.NarrowFetchTest do
   end
 
   describe "Decree.EventStore.read_query/3" do
+    test "reads in full when the store's configuration names `narrow:`" do
+      start_supervised!(Decree.NarrowFetchFixtures.ConfiguredApp)
+      scope = scope()
+
+      data = %EventData{
+        event_type: Atom.to_string(Plain),
+        data: %Plain{scope: scope, note: "a"},
+        metadata: %{"user_key" => "user-value"},
+        correlation_id: UUID.uuid4(),
+        causation_id: UUID.uuid4(),
+        tags: ["scope:" <> scope]
+      }
+
+      app = Decree.NarrowFetchFixtures.ConfiguredApp
+      :ok = EventStore.append_to_stream(app, "other-" <> UUID.uuid4(), :any_version, [data])
+
+      assert {:ok, %{events: [event]}} =
+               EventStore.read_query(app, [[tags: ["scope:" <> scope]]])
+
+      assert %Plain{note: "a"} = event.data
+      assert "other-" <> _uuid = event.stream_id
+      assert event.stream_version == 1
+      assert event.correlation_id == data.correlation_id
+      assert event.causation_id == data.causation_id
+      assert %DateTime{} = event.created_at
+      assert event.metadata["user_key"] == "user-value"
+    end
+
     test "refuses `narrow:`, and sends nothing" do
       for narrow <- [[stream: false, wide_types: []], nil] do
         assert_raise ArgumentError, ~r/`:narrow`/, fn ->

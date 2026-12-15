@@ -240,6 +240,39 @@ defmodule Decree.Store.Storage.ReadQueryNarrowTest do
     end
   end
 
+  describe "a store whose configuration names `narrow:`" do
+    test "reads in full without the call's own, and as the call says with it" do
+      call = [narrow: [stream: true, wide_types: ["paid"]]]
+
+      {:ok, %ReadResult{} = released} = EventStore.read_query(@items, @plain)
+      {:ok, %ReadResult{} = narrow} = EventStore.read_query(@items, call ++ @plain)
+
+      stop_supervised!(TestEventStore)
+
+      start_supervised!(
+        {TestEventStore,
+         deletable: @deletable,
+         enable_hard_deletes: true,
+         serializer: KnownSerializer,
+         narrow: [stream: false, wide_types: []]}
+      )
+
+      # Only a call's own `narrow:` narrows.
+      {:ok, %ReadResult{} = full} = EventStore.read_query(@items, @plain)
+      assert %ReadResult{full | read_at: nil} == %ReadResult{released | read_at: nil}
+
+      for %RecordedEvent{event_number: number} = event <- full.events, number != 15 do
+        assert event.metadata == %{"m" => "v"}
+        assert is_binary(event.correlation_id) and is_binary(event.causation_id)
+        assert %DateTime{} = event.created_at
+        assert is_integer(event.stream_version) and is_binary(event.stream_uuid)
+      end
+
+      {:ok, %ReadResult{} = called} = EventStore.read_query(@items, call ++ @plain)
+      assert %ReadResult{called | read_at: nil} == %ReadResult{narrow | read_at: nil}
+    end
+  end
+
   describe "without the option" do
     test "every statement is the released one, byte for byte" do
       for {{positioned, direction, counter}, sha256} <- @released_renders do
