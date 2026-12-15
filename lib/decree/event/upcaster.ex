@@ -51,7 +51,9 @@ defprotocol Decree.Event.Upcaster do
   metadata, the stream version, the two ids or `created_at`, nor the stream unless its fold
   decrypts: only an upcaster could see them.
   The read knows the types from the consolidated protocol, with the default type provider;
-  otherwise it fetches every event in full.
+  otherwise it fetches every event in full. When an event it fetched narrow decodes, through a
+  `Decree.Serialization.JsonDecoder`, to a struct that implements this protocol, the read is
+  done again in full and only that answer is upcast.
 
   """
 

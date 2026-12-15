@@ -151,12 +151,45 @@ defmodule Decree.EventStore do
   # A decision's or rule's read: `read_query/3`, with `narrow` from `narrow_option/1` passed to
   # the store as `narrow:` when it is not nil. The span, the mapping and the upcast are
   # `read_query/3`'s.
+  #
+  # The wide types are stored types, but an upcaster dispatches on the decoded event, which a
+  # `Decree.Serialization.JsonDecoder` implementation can make a struct of another module. When
+  # an event fetched narrow decodes to a struct with an upcaster other than `Any`, the answer is
+  # dropped whole and the read done again without `narrow:`, so every upcaster still receives
+  # every key `Decree.Event.Upcaster` documents. The two answers never mix: the one upcast is
+  # one statement's, from one snapshot.
+  def read_query_narrow(application, items, opts, nil) do
+    refuse_narrow(opts)
+
+    query_read(application, items, opts)
+  end
+
   def read_query_narrow(application, items, opts, narrow) do
     refuse_narrow(opts)
 
-    opts = if is_nil(narrow), do: opts, else: opts ++ [narrow: narrow]
+    read =
+      case mapped_read(application, items, opts ++ [narrow: narrow]) do
+        {:ok, %ReadResult{events: events}} = read ->
+          if narrow_upcast?(events, Keyword.fetch!(narrow, :wide_types)),
+            do: mapped_read(application, items, opts),
+            else: read
 
-    query_read(application, items, opts)
+        other ->
+          other
+      end
+
+    upcast_read(read, application)
+  end
+
+  # Whether an event fetched narrow, one whose stored type is not wide, decodes to a struct
+  # with an upcaster other than `Any`: one `impl_for/1` per such event.
+  defp narrow_upcast?(events, wide_types) do
+    wide = MapSet.new(wide_types)
+
+    Enum.any?(events, fn %RecordedEvent{event_type: type, data: data} ->
+      not MapSet.member?(wide, type) and
+        Decree.Event.Upcaster.impl_for(data) != Decree.Event.Upcaster.Any
+    end)
   end
 
   defp refuse_narrow(opts) do
@@ -208,20 +241,28 @@ defmodule Decree.EventStore do
   def narrow_option(_impls, _type_provider, _stream?), do: nil
 
   defp query_read(application, items, opts) do
+    application
+    |> mapped_read(items, opts)
+    |> upcast_read(application)
+  end
+
+  # The store's answer in its span, its events mapped, not yet upcast.
+  defp mapped_read(application, items, opts) do
     meta = %{application: application, items: items, opts: opts}
 
-    read =
-      contained_span(:read_query, meta, fn ->
-        {event_store, name} = store(application)
+    contained_span(:read_query, meta, fn ->
+      {event_store, name} = store(application)
 
-        with {:ok, %ReadResult{events: events} = result} <-
-               event_store.read_query(items, with_name(opts, name)) do
-          {:ok, %ReadResult{result | events: Enum.map(events, &from_recorded_event/1)}}
-        end
-      end)
+      with {:ok, %ReadResult{events: events} = result} <-
+             event_store.read_query(items, with_name(opts, name)) do
+        {:ok, %ReadResult{result | events: Enum.map(events, &from_recorded_event/1)}}
+      end
+    end)
+  end
 
-    # Not in the span: an upcaster's failure can hold the stored event it failed on, and it
-    # reaches the caller as it was raised.
+  # Not in the span: an upcaster's failure can hold the stored event it failed on, and it
+  # reaches the caller as it was raised.
+  defp upcast_read(read, application) do
     with {:ok, %ReadResult{events: events} = result} <- read do
       upcast_opts = [additional_metadata: %{application: application}]
 
