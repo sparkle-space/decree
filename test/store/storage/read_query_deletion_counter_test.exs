@@ -15,9 +15,14 @@ defmodule Decree.Store.Storage.ReadQueryDeletionCounterTest do
   @plain [command_tag: @command, tag_items: [1, 2]]
   @nothing [[tags: ["nothing:here"]]]
 
-  # The text the counter adds to the statement, at its two places.
+  # The text the counter adds to the statement: in `head`, and in the final select and each
+  # of its two arms, the matches' and the empty match's.
   @in_head ~s(,\n    \(SELECT value FROM "public".deletion_counter\) AS deletion_counter)
-  @in_select "head.deletion_counter,\n  "
+  @in_select [
+    "(SELECT head.deletion_counter FROM head) AS deletion_counter,\n    ",
+    "answer.deletion_counter,\n  ",
+    "head.deletion_counter,\n    "
+  ]
 
   defmodule UntypedSerializer do
     @behaviour Decree.Store.Serializer
@@ -89,13 +94,18 @@ defmodule Decree.Store.Storage.ReadQueryDeletionCounterTest do
 
         refute off =~ "deletion_counter"
 
-        # The counter's form is the same text with the counter added at its two places, and
+        # The counter's form is the same text with the counter added at its four places, and
         # nothing else.
         on = render(direction, positioned, true)
         assert on =~ @in_head
-        assert on =~ @in_select
 
-        assert on |> String.replace(@in_head, "") |> String.replace(@in_select, "") == off
+        stripped =
+          Enum.reduce(@in_select, String.replace(on, @in_head, ""), fn text, rendered ->
+            assert rendered =~ text
+            String.replace(rendered, text, "")
+          end)
+
+        assert stripped == off
       end
     end
   end

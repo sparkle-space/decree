@@ -85,6 +85,70 @@ defmodule Decree.Store.Storage.QueryPlanTest do
       end
     end
 
+    # Half the store's events carry `broad`, so the read groups 20,000 positions. Grouped by a
+    # hash, positions in their thousands spill at any `work_mem` short of hundreds of MB, as
+    # the planner budgets each `array_agg` group at an allocation block; a sorted aggregate
+    # holds one group at a time. And the wide rows are fetched in the order of the narrow
+    # ones, so the answer is a merge of two ordered arms, and no sort runs over wide rows.
+    test "groups by a sorted aggregate and sorts no wide row, in every form", context do
+      %{plan_conn: conn} = context
+      items = [[tags: ["broad"]], [tags: ["tag-2"]]]
+
+      for counter <- [false, true],
+          direction <- [:forward, :backward],
+          positioned <- [[], [1]],
+          narrow <- [nil, {:with_stream, ["type-1"]}, {:without_stream, ["type-1"]}] do
+        plan = explain(context, items, direction, "tag-1", [1], positioned, counter, narrow)
+        label = inspect({counter, direction, positioned, narrow})
+
+        assert %{"Node Type" => "Merge Append"} = plan, label <> "\n" <> summary(plan)
+        assert_sorted_grouping(plan, positioned, label)
+
+        # Not a cost: with every sort priced out, the grouping still cannot be hashed.
+        {:ok, priced} =
+          Postgrex.transaction(conn, fn tx ->
+            Postgrex.query!(tx, "SET LOCAL enable_sort = off", [])
+
+            explain(
+              Map.put(context, :plan_conn, tx),
+              items,
+              direction,
+              "tag-1",
+              [1],
+              positioned,
+              counter,
+              narrow
+            )
+          end)
+
+        assert_sorted_grouping(priced, positioned, label)
+      end
+    end
+
+    # The final select reaches `head` on its first row, after every probe and the grouping,
+    # so the grouping reads `read_at` first: `clock_timestamp()` is then taken before the first
+    # probe, as when `head` led the final join, and `read_at` does not trail the snapshot by
+    # the read's length.
+    test "reads `head` before any probe, in every form", context do
+      %{schema: schema} = context
+      gate = "WHERE (SELECT head.read_at FROM head) IS NOT NULL\n  GROUP BY hit_rows.position"
+
+      for counter <- [false, true],
+          direction <- [:forward, :backward],
+          positioned <- [false, true],
+          narrow <- [nil, :with_stream, :without_stream] do
+        statement =
+          schema
+          |> Reader.Query.read_query_statement(direction, positioned, counter, narrow)
+          |> IO.iodata_to_binary()
+
+        # One grouping of the positions, filtered on `read_at`, and nothing grouped by a hash.
+        assert length(String.split(statement, "GROUP BY hit_rows.position")) == 2
+        assert length(String.split(statement, gate)) == 2
+        assert statement =~ "array_agg(hit_rows.item ORDER BY hit_rows.item)"
+      end
+    end
+
     test "reads the rows it planned", %{plan_conn: conn, schema: schema} do
       query = compile([[tags: ["tag-1"]]])
 
@@ -614,8 +678,23 @@ defmodule Decree.Store.Storage.QueryPlanTest do
       for %{"Index Name" => "ix_stream_events"} = node <- candidates,
           do: node["Index Cond"] || ""
 
-    assert Enum.any?(conditions, &(&1 =~ ~r/stream_version = hits(_\d+)?\."position"/)),
+    assert Enum.any?(conditions, &(&1 =~ ~r/stream_version = (hits|keyed)(_\d+)?\."position"/)),
            "no per-hit fetch: #{inspect(conditions)}\n#{summary(plan)}"
+  end
+
+  # The positions' grouping: `grouped` in the positioned form, `hits` in the plain one. The
+  # plain form's `hit_tags` may still hash the positions it reads tags for, for its `IN`; that
+  # aggregates no array.
+  defp assert_sorted_grouping(plan, positioned, label) do
+    cte = if positioned == [], do: "CTE hits", else: "CTE grouped"
+
+    assert [grouping] = for(%{"Subplan Name" => ^cte} = node <- nodes(plan), do: node),
+           label <> "\n" <> summary(plan)
+
+    strategies = for %{"Node Type" => "Aggregate"} = node <- nodes(grouping), do: node["Strategy"]
+
+    assert "Sorted" in strategies and "Hashed" not in strategies,
+           label <> " " <> inspect(strategies) <> "\n" <> summary(plan)
   end
 
   # The tags of 2,000 facts are 2,000 rows. Joined as `hit_tags` by a nested loop on a join
@@ -636,11 +715,11 @@ defmodule Decree.Store.Storage.QueryPlanTest do
           %{"Index Name" => "ix_stream_events"} = node <- nodes(subplan),
           do: node["Index Cond"] || ""
 
-    assert Enum.any?(checks, &(&1 =~ ~r/stream_version = hits(_\d+)?\."position"/)),
+    assert Enum.any?(checks, &(&1 =~ ~r/stream_version = (hits|keyed)(_\d+)?\."position"/)),
            "no per-hit bare check: #{inspect(checks)}\n#{summary(plan)}"
   end
 
-  # The fetch stage probes `ix_stream_events` too, by `hits.position`. This is the fragment's
+  # The fetch stage probes `ix_stream_events` too, by the hit's position. This is the fragment's
   # own check, a subplan probing per row, by the position of the row being tested.
   defp assert_live_event_check(plan) do
     checks =
