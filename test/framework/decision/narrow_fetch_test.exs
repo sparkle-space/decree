@@ -233,6 +233,81 @@ defmodule Decree.NarrowFetchFixtures do
     def init(config), do: {:ok, Decree.FrameworkStorage.name_event_store(config)}
   end
 
+  # A store module that implements `Decree.Store` itself, delegating every callback to the
+  # framework store, as a host's wrapper might. Its `read_query/2` tells the process registered
+  # as `:strict_recorder` the options it was sent, and refuses any `c:Decree.Store.read_query/2`
+  # does not document.
+  defmodule StrictStore do
+    @moduledoc false
+    @behaviour Decree.Store
+
+    @store Decree.FrameworkEventStore
+
+    @documented [
+      :from,
+      :direction,
+      :count,
+      :command_tag,
+      :tag_items,
+      :position_items,
+      :deletion_counter,
+      :name,
+      :conn,
+      :timeout
+    ]
+
+    def child_spec(opts), do: @store.child_spec(Keyword.put_new(opts, :name, __MODULE__))
+
+    @impl Decree.Store
+    def start_link(opts), do: @store.start_link(Keyword.put_new(opts, :name, __MODULE__))
+
+    for {fun, arity} <-
+          Decree.Store.behaviour_info(:callbacks) --
+            [
+              {:start_link, 1},
+              {:read_query, 2} | Decree.Store.behaviour_info(:optional_callbacks)
+            ] do
+      args = Macro.generate_arguments(arity, __MODULE__)
+
+      @impl Decree.Store
+      def unquote(fun)(unquote_splicing(args)), do: @store.unquote(fun)(unquote_splicing(args))
+    end
+
+    @impl Decree.Store
+    def read_query(items, opts) do
+      with pid when is_pid(pid) <- Process.whereis(:strict_recorder),
+           do: send(pid, {:strict_read_query, Keyword.keys(opts)})
+
+      case Keyword.keys(opts) -- @documented do
+        [] -> @store.read_query(items, opts)
+        undocumented -> raise ArgumentError, "undocumented options: #{inspect(undocumented)}"
+      end
+    end
+  end
+
+  # `NarrowApp`'s decisions and the rule fixtures' routes, on `StrictStore`.
+  defmodule StrictApp do
+    @moduledoc false
+
+    use Decree.Application,
+      otp_app: :decree,
+      key_source: Decree.PersonalFields.Fixtures.Keys,
+      personal_metadata_keys: [:email],
+      event_store: [
+        event_store: Decree.NarrowFetchFixtures.StrictStore,
+        conditional_appends: [
+          stream_prefixes: ["narrow-folding-", "narrow-personal-", "narrow-recast-"],
+          targets: Decree.RuleFixtures.Stores.targets()
+        ]
+      ],
+      registry: :local
+
+    router Decree.NarrowFetchFixtures.Router
+    router Decree.RuleFixtures.Router
+
+    def init(config), do: {:ok, Decree.FrameworkStorage.name_event_store(config)}
+  end
+
   defmodule OtherTypeProvider do
     @moduledoc false
     @behaviour Decree.EventStore.TypeProvider
@@ -307,6 +382,15 @@ defmodule Decree.Decision.NarrowFetchTest do
     receive do
       {:telemetry, @read_stop, _measurements, %{application: NarrowApp, opts: opts}} ->
         reads([opts | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # The option keys `StrictStore.read_query/2` has been sent since the last call.
+  defp strict_reads(acc \\ []) do
+    receive do
+      {:strict_read_query, keys} -> strict_reads([keys | acc])
     after
       0 -> Enum.reverse(acc)
     end
@@ -440,6 +524,30 @@ defmodule Decree.Decision.NarrowFetchTest do
       refute Atom.to_string(Recast) in wide
       assert Atom.to_string(Recasted) in wide
       refute Keyword.has_key?(answered, :narrow)
+    end
+
+    test "on a store module not made with `use Decree.Store` is in full, with no `narrow:`" do
+      Process.register(self(), :strict_recorder)
+      start_supervised!(Decree.NarrowFetchFixtures.StrictApp)
+
+      scope = scope()
+      seed_folding(scope)
+
+      {released, nil} = folded(Folding, scope)
+      consolidate!()
+
+      command = %Folding{
+        command_id: UUID.uuid4(),
+        claim_id: UUID.uuid4(),
+        scope: scope,
+        script: %{decide: fn state, _command -> {:error, {:folded, state}} end}
+      }
+
+      answer = Decree.NarrowFetchFixtures.StrictApp.dispatch(command, timeout: 60_000)
+
+      assert [keys] = strict_reads()
+      refute :narrow in keys
+      assert answer == released
     end
 
     test "unconsolidated, is fetched in full: no `narrow:`" do
@@ -662,5 +770,49 @@ defmodule Decree.Decision.RuleNarrowFetchTest do
 
     assert [stream: false, wide_types: wide] = narrow
     refute Atom.to_string(Read) in wide
+  end
+
+  test "a rule's reads on a store module not made with `use Decree.Store` are in full" do
+    Process.register(self(), :strict_recorder)
+    start_supervised!(Decree.NarrowFetchFixtures.StrictApp)
+
+    scope = scope()
+    other = scope()
+
+    seed(%Read{scope: scope, note: "first"}, ["scope:" <> scope], App)
+    seed(%Read{scope: other, note: "second"}, ["scope:" <> other], App)
+
+    on_exit(fn -> assert Decree.Event.Upcaster.__protocol__(:impls) == :not_consolidated end)
+    Decree.ConsolidatedUpcasters.consolidate!()
+
+    test = self()
+
+    command =
+      ruled(
+        scope: scope,
+        followup: fn _command, _tag_context, _events ->
+          [[types: [Atom.to_string(Read)], tags: ["scope:" <> other]]]
+        end,
+        execute: fn %RuledAggregate{}, %{id: id, rule_result: %Result{} = result} ->
+          send(test, {:rode, Enum.map(result.events, & &1.note)})
+          %Noted{id: id, note: length(result.events)}
+        end
+      )
+
+    answer = Decree.NarrowFetchFixtures.StrictApp.dispatch(command, timeout: 60_000)
+
+    assert [first, second] = strict_reads()
+    refute :narrow in first
+    refute :narrow in second
+    assert :ok = answer
+    assert_received {:rode, ["first", "second"]}
+  end
+
+  defp strict_reads(acc \\ []) do
+    receive do
+      {:strict_read_query, keys} -> strict_reads([keys | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 end
