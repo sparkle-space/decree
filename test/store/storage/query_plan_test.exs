@@ -133,24 +133,37 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     # The final select reaches `head` on its first row, after every probe and the grouping,
     # so the grouping reads `read_at` first: `clock_timestamp()` is then taken before the first
     # probe, as when `head` led the final join, and `read_at` does not trail the snapshot by
-    # the read's length.
+    # the read's length. The filter is pseudo-constant, so the planner gates the probes with a
+    # `Result` whose one-time filter reads `head` through an init plan, and the executor tests
+    # a one-time filter before it reads the gated node's input.
     test "reads `head` before any probe, in every form", context do
       %{schema: schema} = context
       gate = "WHERE (SELECT head.read_at FROM head) IS NOT NULL\n  GROUP BY hit_rows.position"
+      items = [[tags: ["broad"]], [tags: ["tag-2"]]]
 
       for counter <- [false, true],
           direction <- [:forward, :backward],
-          positioned <- [false, true],
-          narrow <- [nil, :with_stream, :without_stream] do
+          positioned <- [[], [1]],
+          narrow <- [nil, {:with_stream, ["type-1"]}, {:without_stream, ["type-1"]}] do
+        fetch = if narrow, do: elem(narrow, 0)
+
         statement =
           schema
-          |> Reader.Query.read_query_statement(direction, positioned, counter, narrow)
+          |> Reader.Query.read_query_statement(direction, positioned != [], counter, fetch)
           |> IO.iodata_to_binary()
 
         # One grouping of the positions, filtered on `read_at`, and nothing grouped by a hash.
         assert length(String.split(statement, "GROUP BY hit_rows.position")) == 2
         assert length(String.split(statement, gate)) == 2
         assert statement =~ "array_agg(hit_rows.item ORDER BY hit_rows.item)"
+
+        plan = explain(context, items, direction, "tag-1", [1], positioned, counter, narrow)
+
+        assert_head_gates_probes(
+          plan,
+          positioned,
+          inspect({counter, direction, positioned, narrow})
+        )
       end
     end
 
@@ -705,6 +718,48 @@ defmodule Decree.Store.Storage.QueryPlanTest do
     assert "Sorted" in strategies and "Hashed" not in strategies,
            label <> " " <> inspect(strategies) <> "\n" <> summary(plan)
   end
+
+  # Every probe of the grouping (a scan of `event_tags`, `event_types` or `stream_events`
+  # outside an init plan) sits under one `Result` whose one-time filter tests an init plan that
+  # scans `head`. So `head` is read, and `read_at` taken, before the first probe.
+  defp assert_head_gates_probes(plan, positioned, label) do
+    cte = if positioned == [], do: "CTE hits", else: "CTE grouped"
+
+    assert [grouping] = for(%{"Subplan Name" => ^cte} = node <- nodes(plan), do: node),
+           label <> "\n" <> summary(plan)
+
+    head_plans =
+      for %{"Parent Relationship" => "InitPlan", "Subplan Name" => name} = node <-
+            nodes(grouping),
+          Enum.any?(nodes(node), &(&1["CTE Name"] == "head")),
+          do: name
+
+    gates =
+      for %{"One-Time Filter" => filter} = node <- nodes(grouping),
+          Enum.any?(head_plans, &String.contains?(filter, "(" <> &1 <> ")")),
+          do: node
+
+    assert [gate] = gates, label <> " " <> inspect(head_plans) <> "\n" <> summary(plan)
+
+    probes = grouping |> nodes_outside_init_plans() |> Enum.filter(&probe?/1)
+    gated = gate |> nodes_outside_init_plans() |> Enum.filter(&probe?/1)
+
+    assert probes != [] and probes == gated, label <> "\n" <> summary(plan)
+  end
+
+  defp nodes_outside_init_plans(%{"Plans" => plans} = node) do
+    [
+      node
+      | plans
+        |> Enum.reject(&(&1["Parent Relationship"] == "InitPlan"))
+        |> Enum.flat_map(&nodes_outside_init_plans/1)
+    ]
+  end
+
+  defp nodes_outside_init_plans(node), do: [node]
+
+  defp probe?(node),
+    do: node["Relation Name"] in ["event_tags", "event_types", "stream_events"]
 
   # A merge only needs each arm ordered, so a sort over the fetched rows could still feed one.
   # No sort or incremental sort may output an event's body, or read `events` beneath it: the
