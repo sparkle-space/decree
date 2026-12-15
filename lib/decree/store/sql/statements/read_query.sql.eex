@@ -5,6 +5,26 @@
   the command tag and `$9` the tag items. `$10` and `$11` are the store's deletable tag kinds
   and event types.
 
+  `head` is read first. `grouped`, or the plain form's `hits`, filters on `read_at`, a filter
+  constant for the statement, so `head` and its `clock_timestamp()` are taken before the first
+  probe runs, as when `head` led the final join. Without it the final select would take `head`
+  on its first row, after every probe and the grouping, and `read_at` would trail the snapshot
+  by most of the read.
+
+  The positions are grouped by a sorted aggregate, as an `array_agg` with an `ORDER BY` of its
+  own is never hashed. A hashed `GROUP BY` budgets each group at an allocation block, whatever
+  it holds, so past a few thousand hits it spills at any `work_mem` short of hundreds of MB.
+  The sorted one holds one group at a time, and its sort leaves the positions in order, so the
+  cut sorts nothing of its own. `items` comes out sorted, as the host sorts it anyway.
+
+  The wide rows are never sorted. `keyed` orders the narrow rows (position, items, and `bare`
+  or the tags), and `matches` fetches each wide row in that order through laterals, which keep
+  it. The final select takes `head` in one-row subqueries, not a join, which would put the
+  one-row side outer and lose the order. An empty match is a second `UNION ALL` arm, a row of
+  `head` alone when no hit passes the fetch's check, so the planner merges two ordered arms and
+  sorts no wide row. The positioned form's `hits` merges its two ordered arms too, so `keyed`
+  sorts nothing there.
+
   `hit_tags` answers the tags of each hit a tag item matched, as `read_tags.sql.eex` answers
   them, its filter and aggregate the same word for word: a deletable kind's tags and every tag
   of an event of a deletable type are left out, and a position with no row left is absent. An
@@ -28,7 +48,9 @@
 
   A bare position has no fetch. It gets the fetch's check instead: the fetch drops a hit whose
   `$all` row has no `original_stream_id`, by its inner join to `streams`, and the check drops
-  the same rows. `original_stream_id` references `streams`, so where it is not `NULL` the
+  the same rows. The fetch is a left lateral that only a bodied hit runs, and `matches` keeps
+  a bodied hit that fetched a row and a bare hit that passed the check. The empty match's arm
+  asks the same check of every hit. `original_stream_id` references `streams`, so where it is not `NULL` the
   join's row exists, and `events` is reached by a `NOT NULL` key that references it too. The
   check is one `ix_stream_events` probe per bare hit, fenced by `OFFSET 0` as the fetch is.
 
@@ -62,12 +84,14 @@ WITH head AS MATERIALIZED (
 <%= if positioned do %>grouped AS (
   SELECT
     hit_rows.position,
-    array_agg(hit_rows.item) AS items,
+    array_agg(hit_rows.item ORDER BY hit_rows.item) AS items,
     bool_and(hit_rows.item = ANY($12::bigint[])) AS bare
   FROM (
 <%= positions %>
   ) AS hit_rows
+  WHERE (SELECT head.read_at FROM head) IS NOT NULL
   GROUP BY hit_rows.position
+  ORDER BY hit_rows.position <%= order %>
 ),
 hits AS (
   (
@@ -78,88 +102,94 @@ hits AS (
     LIMIT $7::bigint
   )
   UNION ALL
-  SELECT grouped.position, grouped.items, grouped.bare
-  FROM grouped
-  WHERE grouped.bare
+  (
+    SELECT grouped.position, grouped.items, grouped.bare
+    FROM grouped
+    WHERE grouped.bare
+    ORDER BY grouped.position <%= order %>
+  )
+  ORDER BY position <%= order %>
+),
+keyed AS (
+  SELECT hits.position, hits.items, hits.bare
+  FROM hits
+  ORDER BY hits.position <%= order %>
 ),
 matches AS (
   SELECT
-    m.position,
-    m.items,
+    keyed.position,
+    keyed.items,
     c.position IS NOT NULL AS command_row_found,
     c.stamped_at,
     t.tags,
-    m.event_id,
-    m.stream_uuid,
-    m.original_stream_version,
-    m.event_type,
-    m.correlation_id,
-    m.causation_id,
-    m.data,
-    m.metadata,
-    m.created_at
-  FROM (
-    SELECT hits.position, hits.items, f.*
-    FROM hits
-    CROSS JOIN LATERAL (
-<%= if narrow do %>      SELECT e.event_id, s.stream_uuid,
-        CASE WHEN e.event_type = ANY(<%= wide %>) THEN se.original_stream_version END
-          AS original_stream_version,
-        e.event_type,
-        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.correlation_id END AS correlation_id,
-        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.causation_id END AS causation_id,
-        e.data,
-        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.metadata END AS metadata,
-        CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.created_at END AS created_at
-      FROM "<%= schema %>".stream_events se
-<%= if narrow == :with_stream do %>      INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
-      INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-<% else %>      INNER JOIN "<%= schema %>".events e
-        ON e.event_id = se.event_id AND se.original_stream_id IS NOT NULL
-      LEFT JOIN "<%= schema %>".streams s
-        ON s.stream_id = se.original_stream_id AND e.event_type = ANY(<%= wide %>)
-<% end %><% else %>      SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
-        e.correlation_id, e.causation_id, e.data, e.metadata, e.created_at
-      FROM "<%= schema %>".stream_events se
-      INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
-      INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-<% end %>      WHERE se.stream_id = 0 AND se.stream_version = hits.position
-      OFFSET 0
-    ) AS f
-    WHERE NOT hits.bare
-    UNION ALL
-    SELECT hits.position, hits.items, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
-    FROM hits
-    WHERE hits.bare
-      AND EXISTS (
-        SELECT 1
-        FROM "<%= schema %>".stream_events se
-        WHERE se.stream_id = 0 AND se.stream_version = hits.position
-          AND se.original_stream_id IS NOT NULL
-        OFFSET 0
-      )
-  ) AS m
+    f.event_id,
+    f.stream_uuid,
+    f.original_stream_version,
+    f.event_type,
+    f.correlation_id,
+    f.causation_id,
+    f.data,
+    f.metadata,
+    f.created_at
+  FROM keyed
+  LEFT JOIN LATERAL (
+<%= if narrow do %>    SELECT e.event_id, s.stream_uuid,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN se.original_stream_version END
+        AS original_stream_version,
+      e.event_type,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.correlation_id END AS correlation_id,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.causation_id END AS causation_id,
+      e.data,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.metadata END AS metadata,
+      CASE WHEN e.event_type = ANY(<%= wide %>) THEN e.created_at END AS created_at
+    FROM "<%= schema %>".stream_events se
+<%= if narrow == :with_stream do %>    INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
+    INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
+<% else %>    INNER JOIN "<%= schema %>".events e
+      ON e.event_id = se.event_id AND se.original_stream_id IS NOT NULL
+    LEFT JOIN "<%= schema %>".streams s
+      ON s.stream_id = se.original_stream_id AND e.event_type = ANY(<%= wide %>)
+<% end %><% else %>    SELECT e.event_id, s.stream_uuid, se.original_stream_version, e.event_type,
+      e.correlation_id, e.causation_id, e.data, e.metadata, e.created_at
+    FROM "<%= schema %>".stream_events se
+    INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
+    INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
+<% end %>    WHERE NOT keyed.bare AND se.stream_id = 0 AND se.stream_version = keyed.position
+    OFFSET 0
+  ) AS f ON true
   LEFT JOIN LATERAL (
     SELECT c.position, c.stamped_at
     FROM "<%= schema %>".event_tags c
-    WHERE c.tag = $8::text COLLATE "C" AND c.position = m.position
+    WHERE c.tag = $8::text COLLATE "C" AND c.position = keyed.position
     OFFSET 0
   ) AS c ON true
   LEFT JOIN LATERAL (
     SELECT array_agg(tag ORDER BY tag) AS tags
     FROM "<%= schema %>".event_tags
-    WHERE m.items && $9::bigint[]
-      AND position = m.position
+    WHERE keyed.items && $9::bigint[]
+      AND position = keyed.position
       AND NOT (split_part(tag, ':', 1) = ANY($10::text[]))
       AND NOT (event_type = ANY($11::text[]))
     OFFSET 0
   ) AS t ON true
+  WHERE CASE
+    WHEN keyed.bare THEN EXISTS (
+      SELECT 1
+      FROM "<%= schema %>".stream_events se
+      WHERE se.stream_id = 0 AND se.stream_version = keyed.position
+        AND se.original_stream_id IS NOT NULL
+      OFFSET 0
+    )
+    ELSE f.event_id IS NOT NULL
+  END
+  ORDER BY keyed.position <%= order %>
 )
 <% else %>hits AS (
-  SELECT hit_rows.position, array_agg(hit_rows.item) AS items
+  SELECT hit_rows.position, array_agg(hit_rows.item ORDER BY hit_rows.item) AS items
   FROM (
 <%= positions %>
   ) AS hit_rows
+  WHERE (SELECT head.read_at FROM head) IS NOT NULL
   GROUP BY hit_rows.position
   ORDER BY hit_rows.position <%= order %>
   LIMIT $7::bigint
@@ -172,13 +202,19 @@ hit_tags AS (
     AND NOT (event_type = ANY($11::text[]))
   GROUP BY position
 ),
+keyed AS (
+  SELECT hits.position, hits.items, hit_tags.tags
+  FROM hits
+  LEFT JOIN hit_tags ON hit_tags.position = hits.position
+  ORDER BY hits.position <%= order %>
+),
 matches AS (
   SELECT
-    hits.position,
-    hits.items,
+    keyed.position,
+    keyed.items,
     c.position IS NOT NULL AS command_row_found,
     c.stamped_at,
-    hit_tags.tags,
+    keyed.tags,
     f.event_id,
     f.stream_uuid,
     f.original_stream_version,
@@ -188,7 +224,7 @@ matches AS (
     f.data,
     f.metadata,
     f.created_at
-  FROM hits
+  FROM keyed
   CROSS JOIN LATERAL (
 <%= if narrow do %>    SELECT e.event_id, s.stream_uuid,
       CASE WHEN e.event_type = ANY(<%= wide %>) THEN se.original_stream_version END
@@ -211,35 +247,59 @@ matches AS (
     FROM "<%= schema %>".stream_events se
     INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
     INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-<% end %>    WHERE se.stream_id = 0 AND se.stream_version = hits.position
+<% end %>    WHERE se.stream_id = 0 AND se.stream_version = keyed.position
     OFFSET 0
   ) AS f
   LEFT JOIN LATERAL (
     SELECT c.position, c.stamped_at
     FROM "<%= schema %>".event_tags c
-    WHERE c.tag = $8::text COLLATE "C" AND c.position = hits.position
+    WHERE c.tag = $8::text COLLATE "C" AND c.position = keyed.position
     OFFSET 0
   ) AS c ON true
-  LEFT JOIN hit_tags ON hit_tags.position = hits.position
+  ORDER BY keyed.position <%= order %>
 )
 <% end %>SELECT
-  <%= if counter do %>head.deletion_counter,
-  <% end %>head.position,
-  head.read_at,
-  matches.items,
-  matches.command_row_found,
-  matches.stamped_at,
-  matches.tags,
-  matches.position,
-  matches.event_id,
-  matches.stream_uuid,
-  matches.original_stream_version,
-  matches.event_type,
-  matches.correlation_id,
-  matches.causation_id,
-  matches.data,
-  matches.metadata,
-  matches.created_at
-FROM head
-LEFT JOIN matches ON true
-ORDER BY matches.position <%= order %>;
+  <%= if counter do %>answer.deletion_counter,
+  <% end %>answer.head_position,
+  answer.read_at,
+  answer.items,
+  answer.command_row_found,
+  answer.stamped_at,
+  answer.tags,
+  answer.position,
+  answer.event_id,
+  answer.stream_uuid,
+  answer.original_stream_version,
+  answer.event_type,
+  answer.correlation_id,
+  answer.causation_id,
+  answer.data,
+  answer.metadata,
+  answer.created_at
+FROM (
+  SELECT
+    <%= if counter do %>(SELECT head.deletion_counter FROM head) AS deletion_counter,
+    <% end %>(SELECT head.position FROM head) AS head_position,
+    (SELECT head.read_at FROM head) AS read_at,
+    matches.*
+  FROM matches
+  UNION ALL
+  SELECT
+    <%= if counter do %>head.deletion_counter,
+    <% end %>head.position,
+    head.read_at,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+  FROM head
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM hits
+    WHERE EXISTS (
+      SELECT 1
+      FROM "<%= schema %>".stream_events se
+      WHERE se.stream_id = 0 AND se.stream_version = hits.position
+        AND se.original_stream_id IS NOT NULL
+      OFFSET 0
+    )
+  )
+) AS answer
+ORDER BY answer.position <%= order %>;
