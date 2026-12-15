@@ -28,21 +28,26 @@ defmodule Decree.EventStore.RecordedEvent do
     - `created_at` - the datetime, in UTC, indicating when the event was
       created.
 
+  A `Decree.Decision`'s or `Decree.Decision.Rule`'s read leaves `stream_version`,
+  `correlation_id`, `causation_id`, `metadata` and `created_at` nil, and `stream_id` too
+  unless its fold decrypts, for an event whose type has no `Decree.Event.Upcaster` (see
+  "What a dispatch does" in `Decree.Decision`).
+
   """
 
   alias Decree.EventStore.RecordedEvent
 
   @type causation_id :: uuid() | nil
   @type correlation_id :: uuid() | nil
-  @type created_at :: DateTime.t()
+  @type created_at :: DateTime.t() | nil
   @type data :: domain_event()
   @type domain_event :: struct()
   @type event_id :: uuid()
   @type event_number :: non_neg_integer()
   @type event_type :: String.t()
-  @type metadata :: map()
-  @type stream_id :: String.t()
-  @type stream_version :: non_neg_integer()
+  @type metadata :: map() | nil
+  @type stream_id :: String.t() | nil
+  @type stream_version :: non_neg_integer() | nil
   @type uuid :: String.t()
 
   @type t :: %RecordedEvent{

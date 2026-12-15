@@ -160,15 +160,25 @@ defmodule Decree.EventStore do
   # one statement's, from one snapshot. The read done again is a second
   # `[:decree, :event_store, :read_query]` span; the first stops with no `error`, its answer
   # dropped, and a decision's `read_time` covers both statements.
-  def read_query_narrow(application, items, opts, nil) do
-    refuse_narrow(opts)
-
-    query_read(application, items, opts)
-  end
-
+  #
+  # `narrow:` is internal to decree's own store: it is sent only to a store module made with
+  # `use Decree.Store`, which exports `__narrow_read__/0`. Any other store module is sent the
+  # released read, with no option it does not document, and is read in full, as before.
   def read_query_narrow(application, items, opts, narrow) do
     refuse_narrow(opts)
 
+    if is_nil(narrow) or not narrow_store?(application),
+      do: query_read(application, items, opts),
+      else: narrow_read(application, items, opts, narrow)
+  end
+
+  defp narrow_store?(application) do
+    {event_store, _name} = store(application)
+
+    Code.ensure_loaded?(event_store) and function_exported?(event_store, :__narrow_read__, 0)
+  end
+
+  defp narrow_read(application, items, opts, narrow) do
     read =
       case mapped_read(application, items, opts ++ [narrow: narrow]) do
         {:ok, %ReadResult{events: events}} = read ->
