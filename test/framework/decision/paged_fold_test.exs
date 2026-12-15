@@ -154,13 +154,51 @@ defmodule Decree.PagedFoldFixtures do
     end
   end
 
+  # A store module made like `StrictStore` that takes the paged fold, and whose page reads
+  # answer each page without its last event, as no store made with `use Decree.Store` does
+  # under the transaction's snapshot.
+  defmodule ShortStore do
+    @moduledoc false
+    @behaviour Decree.Store
+
+    @store Decree.FrameworkEventStore
+
+    def child_spec(opts), do: @store.child_spec(Keyword.put_new(opts, :name, __MODULE__))
+
+    @impl Decree.Store
+    def start_link(opts), do: @store.start_link(Keyword.put_new(opts, :name, __MODULE__))
+
+    for {fun, arity} <-
+          Decree.Store.behaviour_info(:callbacks) --
+            [{:start_link, 1} | Decree.Store.behaviour_info(:optional_callbacks)] do
+      args = Macro.generate_arguments(arity, __MODULE__)
+
+      @impl Decree.Store
+      def unquote(fun)(unquote_splicing(args)), do: @store.unquote(fun)(unquote_splicing(args))
+    end
+
+    def __paged_read__, do: true
+
+    def read_transaction(fun, opts), do: @store.read_transaction(fun, opts)
+
+    def read_bodies(positions, opts) do
+      with {:ok, events} <- @store.read_bodies(positions, opts),
+           do: {:ok, Enum.drop(events, -1)}
+    end
+  end
+
   @apps [
     App: "enable_hard_deletes: true",
     PoolApp: "pool_size: 1",
     HoldApp: "pool_size: 1, queue_target: 1_000, queue_interval: 5_000",
     BoundApp: "pool_size: 1, queue_target: 1_000, queue_interval: 5_000, timeout: 500",
     PageBoundApp: "pool_size: 1, queue_target: 5_000, queue_interval: 10_000, timeout: 2_000",
-    StrictApp: "event_store: Decree.PagedFoldFixtures.StrictStore"
+    StrictApp: "event_store: Decree.PagedFoldFixtures.StrictStore",
+    # A queued checkout is dropped within a few hundred ms, well inside the store's timeout,
+    # so a read queued behind a held connection fails rather than waits for the pool to take
+    # the connection back.
+    ReadHandlerApp: "pool_size: 1, queue_target: 50, queue_interval: 100, timeout: 2_000",
+    ShortApp: "event_store: Decree.PagedFoldFixtures.ShortStore"
   ]
 
   @doc """
@@ -272,8 +310,10 @@ defmodule Decree.Decision.PagedFoldTest do
     Paged,
     Personal,
     PoolApp,
+    ReadHandlerApp,
     Recast,
     Recasted,
+    ShortApp,
     StrictApp,
     Tight,
     Whole
@@ -736,6 +776,98 @@ defmodule Decree.Decision.PagedFoldTest do
       send(holder, :go)
 
       assert {:ok, %ExecutionResult{}} = Task.await(holding, :infinity)
+    end
+  end
+
+  # A whole read emits `[:decree, :decision, :read]` holding no connection, so a handler on it
+  # may read the store. A paged attempt emits it, and a refusal's alarm, once its transaction
+  # has given its connection back: on a one-connection pool, a handler's read queued behind
+  # the transaction would be dropped.
+  describe "a paged attempt's read event" do
+    setup do
+      start!(ReadHandlerApp)
+      :ok
+    end
+
+    test "is emitted once its connection is released, so a handler on it can read the store" do
+      scope = scope()
+      claimed(scope, "a", ReadHandlerApp)
+      claimed(scope, "b", ReadHandlerApp)
+      read_in_handler(ReadHandlerApp, scope, [@read])
+
+      assert {:ok, %ExecutionResult{aggregate_state: state}} =
+               dispatch(ReadHandlerApp, command(Paged, scope))
+
+      assert notes(state) == ["a", "b", "decided"]
+
+      assert_receive {:handler_read, @read, read}
+      assert {:ok, %{events: [_a, _b]}} = read
+
+      spans = spans(ReadHandlerApp)
+      assert page_sizes(spans) == [2]
+      assert paged?(spans) == [true]
+    end
+
+    test "is emitted with the refusal's alarm once its connection is released, when refused on `max_events`" do
+      scope = scope()
+      for note <- ~w(a b c d e f), do: claimed(scope, note, ReadHandlerApp)
+      read_in_handler(ReadHandlerApp, scope, [@read, @refused])
+
+      assert {:error, :decision_query_too_large} =
+               capture_log_answer(fn -> dispatch(ReadHandlerApp, command(Tight, scope)) end)
+
+      assert_receive {:handler_read, @read, read}
+      assert {:ok, %{events: [_ | _]}} = read
+      assert_receive {:handler_read, @refused, refused}
+      assert {:ok, %{events: [_ | _]}} = refused
+
+      spans = spans(ReadHandlerApp)
+      assert page_sizes(spans) == []
+      assert paged?(spans) == [true]
+      assert matched(spans) == [6]
+    end
+  end
+
+  # A handler on `events` of `app` reads the scope's events from the store, with the store's
+  # own timeout, and sends the test what the read answered. An assertion inside a handler
+  # would only detach it, so the test asserts on the answer.
+  defp read_in_handler(app, scope, events) do
+    test = self()
+    id = make_ref()
+    items = [[types: [PagedFoldFixtures.claimed()], tags: ["scope:" <> scope]]]
+
+    :telemetry.attach_many(
+      id,
+      events,
+      fn
+        event, _measurements, %{application: ^app}, _config ->
+          send(test, {:handler_read, event, EventStore.read_query(app, items)})
+
+        _event, _measurements, _metadata, _config ->
+          :ok
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  # Under the transaction's snapshot every position the positions read answered has an event,
+  # so a page that comes back short is a fault, answered as one, and never folded.
+  describe "a page short of its positions" do
+    test "answers `{:error, :paged_fold_missing_event}`, and no read event" do
+      start!(ShortApp)
+
+      scope = scope()
+      claimed(scope, "a", ShortApp)
+      claimed(scope, "b", ShortApp)
+
+      assert {:error, :paged_fold_missing_event} =
+               capture_log_answer(fn -> dispatch(ShortApp, command(Paged, scope)) end)
+
+      spans = spans(ShortApp)
+      assert page_sizes(spans) == [2]
+      assert spans.reads == []
     end
   end
 
