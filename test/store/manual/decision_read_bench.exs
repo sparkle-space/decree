@@ -20,14 +20,24 @@
 # refuses and what is measured is the read.
 #
 # Runs:
-#   sizes - per size N, one entity with N matched events. `--repeats` dispatches each, the first
-#           after a CHECKPOINT. Per dispatch: wall time, the read cycle's `read_time` and
-#           `fold_time` (`[:decree, :decision, :read]`), the store read span
+#   sizes - per size N and arm (`--arms`), one entity with N matched events. The `narrow` arm's
+#           entity holds `Bench.Hist` events, which have no `Decree.Event.Upcaster`
+#           implementation, so its decision's read fetches them narrow: id, type and data. The
+#           `wide` arm's holds `Bench.HistWide` events, the same struct, body bytes and count
+#           with an identity upcaster, so its read fetches them in full. Each arm has its own
+#           decision, and the run checks before it starts that the store's `narrow:` lists
+#           `Bench.HistWide` and not `Bench.Hist`, and raises otherwise. `--repeats` rounds, each
+#           dispatching every arm once in turn, the first round after a CHECKPOINT. Per
+#           dispatch: wall time, the read cycle's `read_time` and `fold_time`
+#           (`[:decree, :decision, :read]`), the store read span
 #           (`[:decree, :event_store, :read_query]`, the store's answer with deserializing and
 #           mapping), the append span (`append_to_streams`, which holds `$all` for the
-#           condition), and the peak rise in VM memory (total, binary, processes) sampled every
-#           millisecond. Then pg_stat_statements' figures for the read statement, and one
-#           dispatch at the router's default timeout of 5,000 ms, whose answer is printed.
+#           condition), the peak rise in VM memory (total, binary, processes) sampled every
+#           millisecond, whether its reads carried `narrow:`, pg_stat_statements' figures for its
+#           read statement (reset before each dispatch, since both arms send the same text), and
+#           `uptime`'s 1-minute load at its start and end. Per arm: the median and max wall and
+#           peak rise, the median statement figures, the load's min and max over the run, and
+#           one dispatch at the router's default timeout of 5,000 ms, whose answer is printed.
 #   small - an entity of `--small-events` events, dispatched through four decisions that
 #           differ only in `max_events` (1,000, 10,000, 100,000, 1,000,000): the read's `count`
 #           is `max_events + 1`, the per-probe `LIMIT`, so this shows whether a larger bound
@@ -59,6 +69,7 @@
 # Options (lists are comma-separated):
 #   --only sizes,small,hot,refuse,broad,contend,plans  which runs (default: sizes,small,hot)
 #   --sizes 1000,10000,100000,1000000
+#   --arms narrow,wide          the sizes run's arms, interleaved in each round (default: both)
 #   --repeats 5
 #   --body-bytes 250            each event's body, random base64 (one body for every event)
 #   --batch 1000                events per seeding append
@@ -92,7 +103,9 @@ defmodule Bench.Plain do
   # Identity implementations of the protocols with `@fallback_to_any true` in decree's `lib/`.
   # `:test` compiles protocols unconsolidated, and a struct reaching a fallback through a
   # lookup costs far more per call than one with its own implementation (see
-  # `decision_append_bench.exs`), which would inflate every per-event cost here.
+  # `decision_append_bench.exs`), which would inflate every per-event cost here. With
+  # `upcaster: false` the struct has no `Decree.Event.Upcaster` implementation, so a decision
+  # reads it narrow; the bench consolidates every protocol, so its `Any` fallback is as fast.
   defmacro __using__(opts) do
     tags =
       if opts[:tags] == :entity do
@@ -110,9 +123,15 @@ defmodule Bench.Plain do
         unquote(tags)
       end
 
-      defimpl Decree.Event.Upcaster do
-        def upcast(event, _metadata), do: event
-      end
+      unquote(
+        if Keyword.get(opts, :upcaster, true) do
+          quote do
+            defimpl Decree.Event.Upcaster do
+              def upcast(event, _metadata), do: event
+            end
+          end
+        end
+      )
 
       defimpl Decree.Serialization.JsonDecoder do
         def decode(data), do: data
@@ -125,7 +144,17 @@ defmodule Bench.Plain do
   end
 end
 
+# No upcaster, so a decision's read fetches it narrow.
 defmodule Bench.Hist do
+  @moduledoc false
+  @derive Jason.Encoder
+  defstruct [:entity, :seq, :body]
+
+  use Bench.Plain, upcaster: false
+end
+
+# `Bench.Hist` with an identity upcaster, so a decision's read fetches it in full.
+defmodule Bench.HistWide do
   @moduledoc false
   @derive Jason.Encoder
   defstruct [:entity, :seq, :body]
@@ -159,10 +188,12 @@ defmodule Bench.Background do
   use Bench.Plain
 end
 
-defmodule Bench.Read do
-  @moduledoc false
-  use Decree.Command
-  defstruct [:command_id, :ent_id, :entity]
+for name <- [Bench.Read, Bench.ReadWide] do
+  defmodule name do
+    @moduledoc false
+    use Decree.Command
+    defstruct [:command_id, :ent_id, :entity]
+  end
 end
 
 defmodule Bench.Folding do
@@ -180,6 +211,7 @@ defmodule Bench.Folding do
 
       @impl Decree.Decision
       def evolve({count, _last}, %Bench.Hist{seq: seq}), do: {count + 1, seq}
+      def evolve({count, _last}, %Bench.HistWide{seq: seq}), do: {count + 1, seq}
       def evolve(state, %Bench.Noted{}), do: state
 
       @impl Decree.Decision
@@ -200,6 +232,19 @@ defmodule Bench.ReadDecision do
 
   @impl Decree.Decision
   def query(%Bench.Read{entity: entity}, _tag_context), do: item(entity)
+end
+
+# The sizes run's wide arm: `Bench.ReadDecision` over `Bench.HistWide`.
+defmodule Bench.ReadWideDecision do
+  @moduledoc false
+  use Bench.Folding,
+    create: false,
+    max_events: 2_000_000,
+    bound_reason: "the read bench measures reads up to its largest size"
+
+  @impl Decree.Decision
+  def query(%Bench.ReadWide{entity: entity}, _tag_context),
+    do: [[types: ["Elixir.Bench.HistWide"], tags: ["bent:" <> entity]]]
 end
 
 defmodule Bench.Small1k do
@@ -307,6 +352,13 @@ defmodule Bench.Router do
   use Decree.Commands.Router
 
   decide(Bench.Read, to: Bench.ReadDecision, identity: :ent_id, identity_prefix: "bread-")
+
+  decide(Bench.ReadWide,
+    to: Bench.ReadWideDecision,
+    identity: :ent_id,
+    identity_prefix: "breadw-"
+  )
+
   decide(Bench.S1k, to: Bench.Small1k, identity: :ent_id, identity_prefix: "bs1k-")
   decide(Bench.S10k, to: Bench.Small10k, identity: :ent_id, identity_prefix: "bs10k-")
   decide(Bench.S100k, to: Bench.Small100k, identity: :ent_id, identity_prefix: "bs100k-")
@@ -331,6 +383,7 @@ defmodule Bench.App do
       conditional_appends: [
         stream_prefixes: [
           "bread-",
+          "breadw-",
           "bs1k-",
           "bs10k-",
           "bs100k-",
@@ -381,6 +434,7 @@ defmodule Bench do
         strict: [
           only: :string,
           sizes: :string,
+          arms: :string,
           repeats: :integer,
           body_bytes: :integer,
           batch: :integer,
@@ -423,12 +477,20 @@ defmodule Bench do
       end
 
     sizes = ints.(:sizes, [1_000, 10_000, 100_000, 1_000_000])
+
+    arms =
+      case opts[:arms] do
+        nil -> [:narrow, :wide]
+        value -> value |> String.split(",", trim: true) |> Enum.map(&arm!/1)
+      end
+
     hot_sizes = ints.(:hot_sizes, [1_000, 10_000, 100_000])
     contend_sizes = ints.(:contend_sizes, [1_000, 10_000, 100_000])
 
     %{
       runs: runs,
       sizes: sizes,
+      arms: arms,
       repeats: Keyword.get(opts, :repeats, 5),
       body_bytes: Keyword.get(opts, :body_bytes, 250),
       batch: Keyword.get(opts, :batch, 1_000),
@@ -452,6 +514,26 @@ defmodule Bench do
       out: opts[:out],
       keep: Keyword.get(opts, :keep, false)
     }
+  end
+
+  defp arm!("narrow"), do: :narrow
+  defp arm!("wide"), do: :wide
+  defp arm!(other), do: raise(ArgumentError, "unknown arm #{inspect(other)}: narrow or wide")
+
+  # `uptime`'s 1-minute load average, or nil when it cannot be read.
+  def load_1m do
+    case System.cmd("uptime", [], stderr_to_stdout: true) do
+      {out, 0} ->
+        case Regex.run(~r/load averages?:\s*([0-9]+[.,][0-9]+)/, out) do
+          [_, load] -> load |> String.replace(",", ".") |> String.to_float()
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  rescue
+    _ -> nil
   end
 
   # ---------------------------------------------------------------------------------------
@@ -584,7 +666,14 @@ defmodule Bench do
       :incremental_fallbacks
     ])
     |> Map.merge(command_id(metadata))
+    |> Map.merge(narrow_read(metadata))
   end
+
+  # Whether a store read was sent with `narrow:`, from its span's options.
+  defp narrow_read(%{opts: opts}) when is_list(opts),
+    do: %{narrow: not is_nil(Keyword.get(opts, :narrow))}
+
+  defp narrow_read(_metadata), do: %{}
 
   # The dispatch a decision's span stop belongs to, so a run can attribute it.
   defp command_id(%{execution_context: %{command: %{command_id: id}}}), do: %{command_id: id}
@@ -692,8 +781,9 @@ defmodule Bench do
     |> Stream.run()
   end
 
-  # `n` matched events on one entity, in appends of `batch`, each tagged `bent:<entity>`.
-  def seed_entity!(entity, n, batch, body) do
+  # `n` matched events on one entity, in appends of `batch`, each tagged `bent:<entity>`, of
+  # `Bench.Hist` or, for the sizes run's wide arm, `Bench.HistWide`.
+  def seed_entity!(entity, n, batch, body, module \\ Bench.Hist) do
     0..(n - 1)//batch
     |> Enum.each(fn from ->
       upto = min(from + batch, n) - 1
@@ -702,8 +792,8 @@ defmodule Bench do
         for seq <- from..upto do
           %EventData{
             event_id: UUID.uuid4(),
-            event_type: "Elixir.Bench.Hist",
-            data: %Bench.Hist{entity: entity, seq: seq, body: body},
+            event_type: Atom.to_string(module),
+            data: struct!(module, entity: entity, seq: seq, body: body),
             metadata: %{},
             tags: ["bent:" <> entity]
           }
@@ -787,6 +877,9 @@ defmodule Bench do
     retries = for {[:decree, :decision, :retry], _m, meta} <- rows, do: meta[:reason]
     stop = Enum.find_value(rows, %{}, &execute_stop/1)
 
+    narrow =
+      for {[:decree, :event_store, :read_query, :stop], _m, meta} <- rows, do: meta[:narrow]
+
     %{
       answer: label(answer),
       wall_us: us(wall),
@@ -797,6 +890,8 @@ defmodule Bench do
       store_read_us: Enum.sum(store_reads),
       append_us: Enum.sum(appends),
       cycles: length(read),
+      narrow_reads: Enum.count(narrow, &(&1 == true)),
+      wide_reads: Enum.count(narrow, &(&1 != true)),
       retries: retries,
       peak_total_mb: mb(peak.total),
       peak_binary_mb: mb(peak.binary),
@@ -852,39 +947,117 @@ defmodule Bench do
   # ---------------------------------------------------------------------------------------
   # Runs
 
-  def sizes_run(config, opts, entities) do
-    for n <- opts.sizes do
-      entity = Map.fetch!(entities, n)
-      checkpoint(config)
-      stat_reset(config)
+  # Per size, the arms in turn in each round, so a load that drifts over the run falls on every
+  # arm alike. Each dispatch's statement figures are its own: both arms send the same text.
+  def sizes_run(config, opts, entities, wide_entities) do
+    check_arms!()
 
-      samples =
-        for i <- 1..opts.repeats do
-          command = %Bench.Read{command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity}
-          sample = measured_dispatch({:size, n, i}, command)
-          IO.puts("  size #{n} ##{i}: #{inspect(sample)}")
+    for n <- opts.sizes do
+      commands = %{
+        narrow: fn ->
+          %Bench.Read{
+            command_id: UUID.uuid4(),
+            ent_id: UUID.uuid4(),
+            entity: Map.fetch!(entities, n)
+          }
+        end,
+        wide: fn ->
+          %Bench.ReadWide{
+            command_id: UUID.uuid4(),
+            ent_id: UUID.uuid4(),
+            entity: Map.fetch!(wide_entities, n)
+          }
+        end
+      }
+
+      checkpoint(config)
+
+      rounds =
+        for i <- 1..opts.repeats, arm <- opts.arms do
+          load_start = load_1m()
+          stat_reset(config)
+          sample = measured_dispatch({:size, n, arm, i}, commands[arm].())
+          statements = stat_read(config)
+          load_end = load_1m()
+
+          sample =
+            Map.merge(sample, %{
+              arm: arm,
+              round: i,
+              statements: statements,
+              load_start: load_start,
+              load_end: load_end
+            })
+
+          check_fetch!(arm, sample)
+          IO.puts("  size #{n} #{arm} ##{i}: #{inspect(Map.delete(sample, :statements))}")
           sample
         end
 
-      statements = stat_read(config)
+      arms =
+        Map.new(opts.arms, fn arm ->
+          samples = Enum.filter(rounds, &(&1.arm == arm))
 
-      default_timeout =
-        measured_dispatch(
-          {:size_default, n},
-          %Bench.Read{command_id: UUID.uuid4(), ent_id: UUID.uuid4(), entity: entity},
-          5_000
-        )
+          default_timeout = measured_dispatch({:size_default, n, arm}, commands[arm].(), 5_000)
 
-      row = %{
-        size: n,
-        samples: samples,
-        statements: statements,
-        at_default_timeout: default_timeout
-      }
+          {arm,
+           %{samples: samples, summary: arm_summary(samples), at_default_timeout: default_timeout}}
+        end)
+
+      row = %{size: n, arms: arms}
 
       print_size(row)
       row
     end
+  end
+
+  # The store's `narrow:` for a read that decrypts nothing: it must list `Bench.HistWide` and
+  # not `Bench.Hist`, or both arms would fetch alike and the run would measure nothing.
+  defp check_arms! do
+    case Decree.EventStore.narrow_option(false) do
+      [stream: false, wide_types: wide] ->
+        if "Elixir.Bench.HistWide" not in wide or "Elixir.Bench.Hist" in wide,
+          do: raise("the arms would fetch alike: wide types #{inspect(wide)}")
+
+      other ->
+        raise "no narrow fetch (#{inspect(other)}): is the upcaster protocol consolidated?"
+    end
+  end
+
+  # Every read of a dispatch carried `narrow:`; the arm decides only which rows are wide.
+  defp check_fetch!(arm, %{narrow_reads: narrow, wide_reads: 0}) when narrow > 0, do: arm
+
+  defp check_fetch!(arm, sample) do
+    raise "the #{arm} arm's reads were not sent with `narrow:`: #{inspect(Map.take(sample, [:narrow_reads, :wide_reads]))}"
+  end
+
+  defp arm_summary(samples) do
+    median = fn values -> values |> Enum.sort() |> Enum.at(div(length(values), 2)) end
+    of = fn key -> Enum.map(samples, &Map.fetch!(&1, key)) end
+    loads = for sample <- samples, load <- [sample.load_start, sample.load_end], load, do: load
+
+    statement = fn key ->
+      values = for %{statements: [first | _]} <- samples, is_number(first[key]), do: first[key]
+      if values == [], do: nil, else: median.(values)
+    end
+
+    %{
+      wall_median_ms: ms(median.(of.(:wall_us))),
+      wall_max_ms: ms(Enum.max(of.(:wall_us))),
+      read_median_ms: ms(median.(of.(:read_us))),
+      store_read_median_ms: ms(median.(of.(:store_read_us))),
+      fold_median_ms: ms(median.(of.(:fold_us))),
+      peak_total_median_mb: median.(of.(:peak_total_mb)),
+      peak_total_max_mb: Enum.max(of.(:peak_total_mb)),
+      peak_binary_median_mb: median.(of.(:peak_binary_mb)),
+      peak_processes_median_mb: median.(of.(:peak_processes_mb)),
+      mean_exec_median_ms: statement.("mean_exec_ms"),
+      blks_hit_median: statement.("blks_hit_per_call"),
+      blks_read_median: statement.("blks_read_per_call"),
+      temp_blks_median: statement.("temp_blks_per_call"),
+      load_min: if(loads == [], do: nil, else: Enum.min(loads)),
+      load_max: if(loads == [], do: nil, else: Enum.max(loads))
+    }
   end
 
   def small_run(config, opts, entity) do
@@ -1262,18 +1435,26 @@ defmodule Bench do
   defp frequencies(values),
     do: values |> Enum.frequencies() |> Map.new(fn {k, v} -> {inspect(k), v} end)
 
-  def print_size(%{size: n, samples: samples, statements: statements, at_default_timeout: d}) do
-    med = fn key ->
-      samples |> Enum.map(&Map.fetch!(&1, key)) |> Enum.sort() |> Enum.at(div(length(samples), 2))
+  def print_size(%{size: n, arms: arms}) do
+    IO.puts("SIZE #{n}")
+
+    IO.puts(
+      "  arm    | wall med / max ms   | peak total med / max MB | read / store / fold med ms  | exec med ms | blks hit | temp blks | load min-max | at 5,000 ms"
+    )
+
+    for {arm, %{samples: samples, summary: s, at_default_timeout: d}} <- arms do
+      IO.puts(
+        "  #{String.pad_trailing(Atom.to_string(arm), 6)} | " <>
+          "#{s.wall_median_ms} / #{s.wall_max_ms} | " <>
+          "#{s.peak_total_median_mb} / #{s.peak_total_max_mb} | " <>
+          "#{s.read_median_ms} / #{s.store_read_median_ms} / #{s.fold_median_ms} | " <>
+          "#{inspect(s.mean_exec_median_ms)} | #{inspect(s.blks_hit_median)} | " <>
+          "#{inspect(s.temp_blks_median)} | #{inspect(s.load_min)}-#{inspect(s.load_max)} | " <>
+          "#{d.answer} in #{ms(d.wall_us)} ms (#{length(samples)} dispatches, the first in round 1, after the CHECKPOINT: wall #{ms(hd(samples).wall_us)} ms)"
+      )
     end
 
-    IO.puts("""
-    SIZE #{n}: median of #{length(samples)} (first after CHECKPOINT: wall #{ms(hd(samples).wall_us)} ms)
-      wall #{ms(med.(:wall_us))} ms | read_time #{ms(med.(:read_us))} ms | store read span #{ms(med.(:store_read_us))} ms | fold_time #{ms(med.(:fold_us))} ms | append span #{ms(med.(:append_us))} ms
-      peak VM rise: total #{med.(:peak_total_mb)} MB, binary #{med.(:peak_binary_mb)} MB, processes #{med.(:peak_processes_mb)} MB
-      statement: #{inspect(statements)}
-      at the 5,000 ms default timeout: #{d.answer} in #{ms(d.wall_us)} ms
-    """)
+    IO.puts("")
   end
 
   defp git_head do
@@ -1319,7 +1500,14 @@ defmodule Bench do
 
   def main(argv) do
     opts = parse_args(argv)
-    consolidate_protocols!([Bench.Hist, Bench.Noted, Bench.Background, Bench.Step])
+
+    consolidate_protocols!([
+      Bench.Hist,
+      Bench.HistWide,
+      Bench.Noted,
+      Bench.Background,
+      Bench.Step
+    ])
 
     database =
       "decree_bench_" <> (8 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower))
@@ -1382,7 +1570,7 @@ defmodule Bench do
       |> Base.encode64()
       |> binary_part(0, opts.body_bytes)
 
-    {seed_us, {entities, small_entity}} =
+    {seed_us, {entities, wide_entities, small_entity}} =
       :timer.tc(fn ->
         seed_background!(opts.background, body)
 
@@ -1401,6 +1589,17 @@ defmodule Bench do
             {n, entity}
           end)
 
+        # The sizes run's wide arm: the same count and body, as `Bench.HistWide`.
+        wide_entities =
+          if :sizes in opts.runs and :wide in opts.arms,
+            do:
+              Map.new(opts.sizes, fn n ->
+                entity = UUID.uuid4()
+                seed_entity!(entity, n, opts.batch, body, Bench.HistWide)
+                {n, entity}
+              end),
+            else: %{}
+
         small = UUID.uuid4()
         seed_entity!(small, opts.small_events, opts.batch, body)
 
@@ -1413,7 +1612,7 @@ defmodule Bench do
               ),
             else: %{}
 
-        {entities, {small, broads}}
+        {entities, wide_entities, {small, broads}}
       end)
 
     {small_entity, broads} = small_entity
@@ -1437,7 +1636,7 @@ defmodule Bench do
     results =
       if :sizes in opts.runs do
         IO.puts("\nRUN sizes")
-        Map.put(results, :sizes, sizes_run(config, opts, entities))
+        Map.put(results, :sizes, sizes_run(config, opts, entities, wide_entities))
       else
         results
       end
