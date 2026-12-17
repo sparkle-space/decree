@@ -545,14 +545,38 @@ defmodule Decree.Decision.IncrementalRetryTest do
       assert stop_metadata(command).incremental_fallbacks == 1
     end
 
+    # `read_time` is read against the clock it is taken on, not against a fixed bound: with the
+    # event's own `fold_time`, it must fit between the retry's `query/2` returning and its read
+    # event, both stamped on the dispatch's process. The read starts after `query/2` returns, the
+    # fold starts after the read ends, and the event fires after the fold ends, so the two
+    # spans do not overlap and this holds however loaded the host is, however long the fold
+    # takes. A `read_time` that held `query/2` would hold its 100 ms sleep and overrun the
+    # bracket by about as much, less only what ran between those spans.
     test "and an extended attempt's `read_time` leaves `query/2` out" do
       test = self()
       {:ok, calls} = Agent.start_link(fn -> 0 end)
 
       query = fn command ->
-        if Agent.get_and_update(calls, &{&1, &1 + 1}) > 0, do: Process.sleep(100)
+        if Agent.get_and_update(calls, &{&1, &1 + 1}) > 0 do
+          Process.sleep(100)
+          send(test, {:query_returned, System.monotonic_time()})
+        end
+
         [[types: [Atom.to_string(Claimed)], tags: ["scope:" <> command.scope]]]
       end
+
+      stamped = make_ref()
+
+      :telemetry.attach(
+        stamped,
+        @read,
+        fn _event, measurements, metadata, _config ->
+          send(test, {:read_emitted, System.monotonic_time(), measurements, metadata})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(stamped) end)
 
       command = plain(decide: holding_decide(test), query: query)
 
@@ -567,10 +591,18 @@ defmodule Decree.Decision.IncrementalRetryTest do
       send(pid, :go)
       assert :ok = Task.await(task, :infinity)
 
-      assert_received {:telemetry, @read, %{read_time: read_time},
+      assert_received {:query_returned, returned}
+
+      assert_received {:read_emitted, emitted, %{read_time: read_time, fold_time: fold_time},
                        %{attempt: 2, incremental: true}}
 
-      assert read_time < System.convert_time_unit(100, :millisecond, :native)
+      assert read_time + fold_time <= emitted - returned,
+             "the extended attempt's read_time, " <>
+               "#{System.convert_time_unit(read_time, :native, :microsecond)} us, with its " <>
+               "fold_time, #{System.convert_time_unit(fold_time, :native, :microsecond)} us, " <>
+               "is longer than the " <>
+               "#{System.convert_time_unit(emitted - returned, :native, :microsecond)} " <>
+               "us from `query/2` returning to its read event"
     end
 
     test "and a fallback's `read_time` holds `query/2`" do

@@ -340,16 +340,16 @@ defmodule Decree.Store.AdvisoryLocksTest do
       on_exit(fn -> send(holder, :release) end)
 
       # Both have five seconds left, yet answer at once, not after the pool's
-      # queue gives up on them.
-      {lock_elapsed, lock_reply} = timed(fn -> AdvisoryLocks.try_advisory_lock(@locks, 1) end)
+      # queue gives up on them: the pool refuses them without queuing them, which its
+      # message says. A queued checkout is answered "dropped from queue" or "deadline
+      # reached while in queue" instead, however long it took.
+      lock_reply = AdvisoryLocks.try_advisory_lock(@locks, 1)
+      probe_reply = AdvisoryLocks.subscription_locks(@locks, [1])
 
-      {probe_elapsed, probe_reply} =
-        timed(fn -> AdvisoryLocks.subscription_locks(@locks, [1]) end)
-
-      assert {:error, %DBConnection.ConnectionError{}} = lock_reply
-      assert {:error, %DBConnection.ConnectionError{}} = probe_reply
-      assert lock_elapsed < 500
-      assert probe_elapsed < 500
+      assert {:error, %DBConnection.ConnectionError{message: lock_message}} = lock_reply
+      assert {:error, %DBConnection.ConnectionError{message: probe_message}} = probe_reply
+      assert lock_message =~ "connection not available and queuing is disabled"
+      assert probe_message =~ "connection not available and queuing is disabled"
       assert tracked_locks() == []
 
       # Once the connection is free, both are served.

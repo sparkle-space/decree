@@ -308,8 +308,8 @@ defmodule Decree.Decision.PagedFoldTest do
   # 5,000 at a time, in one `REPEATABLE READ, READ ONLY` transaction, and answers what the same
   # decision answers on a whole read, but for the order of its refusals beside an event it
   # cannot read: it decides `max_events` and the index and activation checks on the positions,
-  # before it reads any event. Some tests load the consolidated upcaster protocol, which is
-  # global, so this case is never async.
+  # before it reads any event. Some tests load consolidated protocols (`JsonDecoder` and the
+  # upcaster protocol), which are global, so this case is never async.
   use Decree.DecisionStoreCase
 
   alias Decree.Commands.ExecutionResult
@@ -348,6 +348,65 @@ defmodule Decree.Decision.PagedFoldTest do
 
     :ok
   end
+
+  # The tests that fold a page of 5,000 events run once for each fetch a page can take: narrow,
+  # as a consumer's build reads, and in full. decree's test build does not consolidate
+  # protocols, and unconsolidated, `Decree.Serialization.JsonDecoder` and `Decree.Event.Upcaster`
+  # look up an event's implementation with `Code.ensure_compiled/1`. A lookup that finds none,
+  # `Claimed`'s upcaster, searches the code path through the code server: once for every event
+  # of the page, inside the paged attempt's transaction. On a loaded host that takes seconds to
+  # minutes, past the clocks these tests pin: the store's timeout (2,000 ms on `PageBoundApp`,
+  # 15,000 ms on `App`) and the test's own 60 s.
+  #
+  # So both fetches load the consolidated `JsonDecoder`, whose dispatch is the same and
+  # makes no call. The narrow fetch loads the consolidated upcaster protocol too, which turns
+  # it on. The full fetch needs that protocol unconsolidated, so it gives `Claimed` an upcaster
+  # for the test, which answers the event unchanged, as `Any`'s does: the lookup then finds a
+  # loaded module and makes no call. `assert_fetch/2` pins which fetch each page took. Each is
+  # undone when the test exits.
+  defp build!(:narrow) do
+    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
+    Decree.ConsolidatedUpcasters.consolidate!()
+  end
+
+  defp build!(:full) do
+    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
+    identity_upcaster!(Decree.DecisionFixtures.Claimed)
+    assert Decree.Event.Upcaster.__protocol__(:impls) == :not_consolidated
+  end
+
+  # An upcaster for `event` that answers it unchanged, removed when the test exits, so no
+  # later test's consolidated protocol lists it.
+  defp identity_upcaster!(event) do
+    impl = Module.concat(Decree.Event.Upcaster, event)
+    refute Code.ensure_loaded?(impl)
+
+    Code.eval_quoted(
+      quote do
+        defimpl Decree.Event.Upcaster, for: unquote(event) do
+          def upcast(event, _metadata), do: event
+        end
+      end
+    )
+
+    on_exit(fn ->
+      :code.purge(impl)
+      :code.delete(impl)
+      :code.purge(impl)
+    end)
+  end
+
+  # A narrow page asks for `Claimed`'s narrow row: its `narrow:` is set and does not list the
+  # type as wide. A full page sends no `narrow:`.
+  defp assert_fetch(%{pages: [_ | _] = pages}, :narrow) do
+    for page <- pages do
+      assert [_ | _] = narrow = Keyword.get(page.opts, :narrow)
+      refute PagedFoldFixtures.claimed() in Keyword.fetch!(narrow, :wide_types)
+    end
+  end
+
+  defp assert_fetch(%{pages: [_ | _] = pages}, :full),
+    do: refute(Enum.any?(pages, &Keyword.has_key?(&1.opts, :narrow)))
 
   defp start!(app) do
     start_supervised!(app)
@@ -470,30 +529,35 @@ defmodule Decree.Decision.PagedFoldTest do
       assert matched(paged_spans) == matched(whole_spans)
     end
 
-    test "at exactly one page, and one event past it" do
-      scope = scope()
-      seed_many(scope, @page)
+    for fetch <- [:narrow, :full] do
+      test "at exactly one page, and one event past it, fetched #{fetch}" do
+        build!(unquote(fetch))
+        scope = scope()
+        seed_many(scope, @page)
 
-      {{whole, whole_spans}, {paged, paged_spans}} = both(scope)
+        {{whole, whole_spans}, {paged, paged_spans}} = both(scope)
 
-      assert {:ok, %ExecutionResult{aggregate_state: state}} = paged
-      assert length(state) == @page + 1
-      assert_same(whole, paged)
-      assert page_sizes(paged_spans) == [@page]
-      assert matched(paged_spans) == matched(whole_spans)
+        assert {:ok, %ExecutionResult{aggregate_state: state}} = paged
+        assert length(state) == @page + 1
+        assert_same(whole, paged)
+        assert page_sizes(paged_spans) == [@page]
+        assert matched(paged_spans) == matched(whole_spans)
+        assert_fetch(paged_spans, unquote(fetch))
 
-      seed_many(scope, 1, @page + 1)
+        seed_many(scope, 1, @page + 1)
 
-      {{whole, whole_spans}, {paged, paged_spans}} = both(scope)
+        {{whole, whole_spans}, {paged, paged_spans}} = both(scope)
 
-      assert {:ok, %ExecutionResult{aggregate_state: state}} = paged
-      assert length(state) == @page + 2
-      assert notes(state) == Enum.map(1..(@page + 1), &"n#{&1}") ++ ["decided"]
-      assert_same(whole, paged)
-      assert page_sizes(paged_spans) == [@page, 1]
-      assert paged?(paged_spans) == [true]
-      assert matched(paged_spans) == matched(whole_spans)
-      assert page_sizes(whole_spans) == []
+        assert {:ok, %ExecutionResult{aggregate_state: state}} = paged
+        assert length(state) == @page + 2
+        assert notes(state) == Enum.map(1..(@page + 1), &"n#{&1}") ++ ["decided"]
+        assert_same(whole, paged)
+        assert page_sizes(paged_spans) == [@page, 1]
+        assert paged?(paged_spans) == [true]
+        assert matched(paged_spans) == matched(whole_spans)
+        assert page_sizes(whole_spans) == []
+        assert_fetch(paged_spans, unquote(fetch))
+      end
     end
 
     test "on an empty match" do
@@ -572,50 +636,55 @@ defmodule Decree.Decision.PagedFoldTest do
       assert paged?(spans) == [true]
     end
 
-    test "folds its snapshot when a matched stream is hard deleted between two pages" do
-      start!(App)
+    for fetch <- [:narrow, :full] do
+      test "folds its snapshot when a matched stream is hard deleted between two pages, fetched #{fetch}" do
+        build!(unquote(fetch))
+        start!(App)
 
-      scope = scope()
-      doomed = "other-" <> UUID.uuid4()
-      seed_many(scope, @page)
-      claimed(scope, "doomed", App, doomed)
+        scope = scope()
+        doomed = "other-" <> UUID.uuid4()
+        seed_many(scope, @page)
+        claimed(scope, "doomed", App, doomed)
 
-      test = self()
-      id = make_ref()
-      store = Module.concat([App, "FrameworkEventStore"])
+        test = self()
+        id = make_ref()
+        store = Module.concat([App, "FrameworkEventStore"])
 
-      # On the first page's stop, inside the paged attempt's transaction, another connection
-      # of the pool hard deletes the stream whose event is on the second page.
-      :telemetry.attach(
-        id,
-        @bodies_stop,
-        fn _event, _measurements, %{application: App}, _config ->
-          :telemetry.detach(id)
+        # On the first page's stop, inside the paged attempt's transaction, another connection
+        # of the pool hard deletes the stream whose event is on the second page.
+        :telemetry.attach(
+          id,
+          @bodies_stop,
+          fn _event, _measurements, %{application: App}, _config ->
+            :telemetry.detach(id)
 
-          deleted =
-            Decree.FrameworkEventStore.delete_stream(doomed, :any_version, :hard, name: store)
+            deleted =
+              Decree.FrameworkEventStore.delete_stream(doomed, :any_version, :hard, name: store)
 
-          send(test, {:deleted, deleted})
-        end,
-        nil
-      )
+            send(test, {:deleted, deleted})
+          end,
+          nil
+        )
 
-      on_exit(fn -> :telemetry.detach(id) end)
+        on_exit(fn -> :telemetry.detach(id) end)
 
-      assert {:ok, %ExecutionResult{aggregate_state: state}} =
-               dispatch(App, command(Paged, scope))
+        assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                 dispatch(App, command(Paged, scope))
 
-      assert_received {:deleted, :ok}
-      assert length(state) == @page + 2
-      assert state |> notes() |> Enum.take(-2) == ["doomed", "decided"]
-      assert page_sizes(spans(App)) == [@page, 1]
+        assert_received {:deleted, :ok}
+        assert length(state) == @page + 2
+        assert state |> notes() |> Enum.take(-2) == ["doomed", "decided"]
+        pages = spans(App)
+        assert page_sizes(pages) == [@page, 1]
+        assert_fetch(pages, unquote(fetch))
 
-      # A dispatch after the delete reads what the store holds now.
-      assert {:ok, %ExecutionResult{aggregate_state: state}} =
-               dispatch(App, command(Paged, scope))
+        # A dispatch after the delete reads what the store holds now.
+        assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                 dispatch(App, command(Paged, scope))
 
-      assert length(state) == @page + 1
-      refute "doomed" in notes(state)
+        assert length(state) == @page + 1
+        refute "doomed" in notes(state)
+      end
     end
 
     test "is refused on `max_events` by its positions' count, before any page is read" do
@@ -724,38 +793,42 @@ defmodule Decree.Decision.PagedFoldTest do
       assert notes(state) == ["hold", "decided"]
     end
 
-    test "answers an error, not another snapshot's events, once its hold outlasts the store's timeout" do
-      start!(PageBoundApp)
-      Process.register(self(), :paged_fold_hold)
+    for fetch <- [:narrow, :full] do
+      test "answers an error, not another snapshot's events, once its hold outlasts the store's timeout, fetched #{fetch}" do
+        build!(unquote(fetch))
+        start!(PageBoundApp)
+        Process.register(self(), :paged_fold_hold)
 
-      scope = scope()
-      claimed(scope, "hold", PageBoundApp)
-      seed_many(scope, @page, 1, PageBoundApp)
-      drain()
+        scope = scope()
+        claimed(scope, "hold", PageBoundApp)
+        seed_many(scope, @page, 1, PageBoundApp)
+        drain()
 
-      task =
-        Task.async(fn ->
-          capture_log_answer(fn -> dispatch(PageBoundApp, command(Paged, scope), :infinity) end)
-        end)
+        task =
+          Task.async(fn ->
+            capture_log_answer(fn -> dispatch(PageBoundApp, command(Paged, scope), :infinity) end)
+          end)
 
-      # The fold holds on the first page's first event, inside the transaction.
-      assert_receive {:folding, holder}, 30_000
+        # The fold holds on the first page's first event, inside the transaction.
+        assert_receive {:folding, holder}, 30_000
 
-      # Served only once the pool has taken the connection back, past the store's timeout. The
-      # timeout, 2,000 ms, leaves the first page's read well inside it.
-      items = [[types: [PagedFoldFixtures.claimed()], tags: ["scope:none"]]]
-      assert {:ok, %{events: []}} = EventStore.read_query(PageBoundApp, items, timeout: 5_000)
+        # Served only once the pool has taken the connection back, past the store's timeout. The
+        # timeout, 2,000 ms, leaves the first page's read well inside it.
+        items = [[types: [PagedFoldFixtures.claimed()], tags: ["scope:none"]]]
+        assert {:ok, %{events: []}} = EventStore.read_query(PageBoundApp, items, timeout: 5_000)
 
-      send(holder, :go)
+        send(holder, :go)
 
-      # The second page is read on a connection the pool has taken back: an error, not the
-      # events of another snapshot.
-      assert {:error, message} = Task.await(task, :infinity)
-      assert is_binary(message)
+        # The second page is read on a connection the pool has taken back: an error, not the
+        # events of another snapshot.
+        assert {:error, message} = Task.await(task, :infinity)
+        assert is_binary(message)
 
-      spans = spans(PageBoundApp)
-      assert page_sizes(spans) == [@page, 1]
-      assert matched(spans) == []
+        spans = spans(PageBoundApp)
+        assert page_sizes(spans) == [@page, 1]
+        assert matched(spans) == []
+        assert_fetch(spans, unquote(fetch))
+      end
     end
 
     test "answers a connection the pool cannot give it as a whole read answers it" do
