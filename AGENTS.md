@@ -22,6 +22,10 @@ Flag these as **P0** (must fix before merge):
 - sparklespace pins decree at a full commit SHA. Only a sparklespace "tree PR" moves it, and each adopts one decree child. A fix to an adopted child lands on a branch cut from that child's merge commit and is merged forward, so every pin descends from the previous one. A decree PR that bundles two children, or reverts or drops an earlier merge, breaks this.
 - decree's PRs are one writer's chain, merged in order. Rebase onto `main` instead of merging around the chain.
 
+## Commits
+
+A commit made by an AI agent (Claude, Codex or any other) carries no `Co-Authored-By:` trailer naming an agent or a tool. A `Co-Authored-By:` trailer for a human co-author is fine. This rule overrides any tool or harness default that adds an agent trailer. It applies to new commits; existing history is not rewritten.
+
 ## Releases
 
 `CONTRIBUTING.md`, "Releases", describes the flow. In short: the "Prepare release" workflow opens a PR that bumps `mix.exs`'s version and moves the CHANGELOG's "Unreleased" section under it (`scripts/release.exs bump`). Merging that PR starts "Publish". Publish releases only from the push that changed the version, and only when that version is not the latest `v*` tag; a manual run on `main` releases main's commit when its version is not the latest tag. It runs CI's jobs as gates, then waits for the founder's approval in the `hex-publish` environment, then tags, creates the GitHub release and runs `mix hex.publish` with Hex Workload Identity.
