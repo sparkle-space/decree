@@ -429,6 +429,8 @@ defmodule Decree.Decision.UseTest do
 
     # A fold a `use` after `use Decree.Decision` defines in its own `@before_compile`, which runs
     # after decree's: `{decision, stderr}`. `written` is what the module body defines itself.
+    # The capture is shared with every async test writing to stderr meanwhile (a neighbour's
+    # compile warnings included), so a test reads in it only what names its own module.
     defp injecting_fold(injected, written) do
       name = "Decree.Decision.UseTest.Injected#{System.unique_integer([:positive])}"
 
@@ -472,7 +474,7 @@ defmodule Decree.Decision.UseTest do
       {decision, stderr} =
         injecting_fold("def evolve(state, _event, keys), do: state ++ keys", "")
 
-      refute stderr =~ "evolve"
+      refute stderr =~ inspect(decision)
       assert %{evolve_keys?: true} = decision.__decision__()
 
       assert {:error, {:folded, [:k]}} =
@@ -500,7 +502,7 @@ defmodule Decree.Decision.UseTest do
     test "is read off the final module: a later hook's lone `evolve/2` folds with no warning" do
       {decision, stderr} = injecting_fold("def evolve(state, event), do: state ++ [event]", "")
 
-      refute stderr =~ "evolve"
+      refute stderr =~ inspect(decision)
       assert %{evolve_keys?: false} = decision.__decision__()
 
       assert {:error, {:folded, [:event]}} =
