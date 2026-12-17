@@ -350,7 +350,7 @@ decree is derived from [Commanded](https://github.com/commanded/commanded), [Eve
 - `UPSTREAM.md`: the upstream versions, the fixes carried from upstream, every departure from it, and the dependency pins.
 - `DROPPED_TESTS.md`: the upstream tests decree does not run, and why.
 
-Issue references such as `sparkle-space/sparklespace#N` in the code, the docs and the commit history point at sparkle.space's own tracker, which is private.
+Issue references in the code, the docs and the commit history point at sparkle.space's own tracker, which is private. They are written as `sparklespace/sparklespace#N`, in a code span so that GitHub does not link them. Older references in the form `sparkle-space/sparklespace#N` point at the tracker's earlier GitHub copy, which is frozen. Neither form opens for a reader outside sparkle.space.
 
 ## Contributing and security
 
