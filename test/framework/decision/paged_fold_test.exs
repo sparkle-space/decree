@@ -349,6 +349,21 @@ defmodule Decree.Decision.PagedFoldTest do
     :ok
   end
 
+  # The tests that fold a page of 5,000 events run as a consumer's build does, with protocols
+  # consolidated. decree's test build does not consolidate them, and unconsolidated,
+  # `Decree.Serialization.JsonDecoder` and `Decree.Event.Upcaster` each find an event's
+  # implementation, or that it has none, with a call to the code server: two calls for every
+  # event of the page, inside the paged attempt's transaction. On a loaded host those take
+  # seconds, past the clocks these tests pin: the store's timeout (2,000 ms on `PageBoundApp`,
+  # 15,000 ms on `App`) and the test's own 60 s. Consolidated, dispatch is the same and makes
+  # no call. A consolidated upcaster protocol turns the narrow fetch on, so these tests read
+  # their pages narrow; "fetches every page in full when the upcaster protocol is not
+  # consolidated" pins the full fetch. Both are restored when the test exits.
+  defp consumer_build! do
+    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
+    Decree.ConsolidatedUpcasters.consolidate!()
+  end
+
   defp start!(app) do
     start_supervised!(app)
     drain()
@@ -471,6 +486,7 @@ defmodule Decree.Decision.PagedFoldTest do
     end
 
     test "at exactly one page, and one event past it" do
+      consumer_build!()
       scope = scope()
       seed_many(scope, @page)
 
@@ -573,6 +589,7 @@ defmodule Decree.Decision.PagedFoldTest do
     end
 
     test "folds its snapshot when a matched stream is hard deleted between two pages" do
+      consumer_build!()
       start!(App)
 
       scope = scope()
@@ -725,6 +742,7 @@ defmodule Decree.Decision.PagedFoldTest do
     end
 
     test "answers an error, not another snapshot's events, once its hold outlasts the store's timeout" do
+      consumer_build!()
       start!(PageBoundApp)
       Process.register(self(), :paged_fold_hold)
 
