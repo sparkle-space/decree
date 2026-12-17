@@ -26,6 +26,10 @@ Flag these as **P0** (must fix before merge):
 
 A commit made by an AI agent (Claude, Codex or any other) carries no `Co-Authored-By:` trailer naming an agent or a tool. A `Co-Authored-By:` trailer for a human co-author is fine. This rule overrides any tool or harness default that adds an agent trailer. It applies to new commits; existing history is not rewritten.
 
+## Pull request descriptions
+
+A pull request description written by an AI agent (Claude, Codex or any other) carries no "Generated with …" footer naming an agent or a tool. This rule overrides any tool or harness default that adds one.
+
 ## Releases
 
 `CONTRIBUTING.md`, "Releases", describes the flow. In short: the "Prepare release" workflow opens a PR that bumps `mix.exs`'s version and moves the CHANGELOG's "Unreleased" section under it (`scripts/release.exs bump`). Merging that PR starts "Publish". Publish releases only from the push that changed the version, and only when that version is not the latest `v*` tag; a manual run on `main` releases main's commit when its version is not the latest tag. It runs CI's jobs as gates, then waits for the founder's approval in the `hex-publish` environment, then tags, creates the GitHub release and runs `mix hex.publish` with Hex Workload Identity.
@@ -58,4 +62,4 @@ Flag these on a decree PR:
 
 ## Issue references
 
-Tracking lives in `sparkle-space/sparklespace`. A PR cites its issue as `Refs sparkle-space/sparklespace#N`. That tracker is private, so a `sparklespace#N` link in decree's code, docs or history does not open for a reader outside sparkle.space.
+Tracking lives in sparkle.space's own issue tracker, the repository `sparklespace/sparklespace` on its private Forgejo server. A PR cites its issue as `Refs sparklespace/sparklespace#N`, in a code span (backticks), so GitHub never links it to a GitHub repository of the same name. The reference names the Forgejo repository, not a GitHub one; do not change it to a GitHub form. Older references in the form `sparkle-space/sparklespace#N` name the tracker's earlier GitHub copy, which is frozen; they stay as they are. The tracker is private, so a `sparklespace#N` reference in decree's code, docs or history does not open for a reader outside sparkle.space.
