@@ -344,6 +344,10 @@ defmodule Decree.Store.ConfigTest do
     assert Keyword.fetch!(Config.parse(ssl: true), :ssl) == true
   end
 
+  # Both tests read `pg_stat_activity` for the test's own database only: it lists the whole
+  # cluster's connections, so a run beside this one on the same server (another
+  # `MIX_TEST_PARTITION`, another suite) in the first test would otherwise fail the second,
+  # and its connections could pass the first's count (sparklespace/sparklespace#11074).
   describe "setting application parameters" do
     setup do
       postgrex_config = TestEventStore.config()
@@ -364,6 +368,7 @@ defmodule Decree.Store.ConfigTest do
           SELECT application_name
           FROM pg_stat_activity
           WHERE application_name = 'event_store_test'
+            AND datname = current_database()
           """,
           []
         )
@@ -379,6 +384,7 @@ defmodule Decree.Store.ConfigTest do
           SELECT application_name
           FROM pg_stat_activity
           WHERE application_name = 'event_store_test'
+            AND datname = current_database()
           """,
           []
         )
