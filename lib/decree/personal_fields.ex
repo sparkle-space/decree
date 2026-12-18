@@ -760,12 +760,12 @@ defmodule Decree.PersonalFields do
   defp value(nil, _form), do: nil
   defp value(map, form), do: Map.get(map, form)
 
-  # Not loaded is not the same as not exported, and a module read too early must not skip this.
   # `Decree.Event.PersonalFields.declaration/1`, its implementation looked up through
   # `Decree.ProtocolCache`: once a type inside a `cached/1` (an append, a rehydration), as the
   # protocol does outside one.
   defp declaration_of(data), do: ProtocolCache.impl_for!(Protocol, data).declaration(data)
 
+  # Not loaded is not the same as not exported, and a module read too early must not skip this.
   defp exports?(module, function) do
     Code.ensure_loaded?(module) and function_exported?(module, function, 0)
   end
