@@ -350,50 +350,16 @@ defmodule Decree.Decision.PagedFoldTest do
   end
 
   # The tests that fold a page of 5,000 events run once for each fetch a page can take: narrow,
-  # as a consumer's build reads, and in full. decree's test build does not consolidate
-  # protocols, and unconsolidated, `Decree.Serialization.JsonDecoder` and `Decree.Event.Upcaster`
-  # look up an event's implementation with `Code.ensure_compiled/1`. A lookup that finds none,
-  # `Claimed`'s upcaster, searches the code path through the code server: once for every event
-  # of the page, inside the paged attempt's transaction. On a loaded host that takes seconds to
-  # minutes, past the clocks these tests pin: the store's timeout (2,000 ms on `PageBoundApp`,
-  # 15,000 ms on `App`) and the test's own 60 s.
-  #
-  # So both fetches load the consolidated `JsonDecoder`, whose dispatch is the same and
-  # makes no call. The narrow fetch loads the consolidated upcaster protocol too, which turns
-  # it on. The full fetch needs that protocol unconsolidated, so it gives `Claimed` an upcaster
-  # for the test, which answers the event unchanged, as `Any`'s does: the lookup then finds a
-  # loaded module and makes no call. `assert_fetch/2` pins which fetch each page took. Each is
-  # undone when the test exits.
-  defp build!(:narrow) do
-    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
-    Decree.ConsolidatedUpcasters.consolidate!()
-  end
+  # as a consumer's build reads, and in full. Only a consolidated upcaster protocol turns the
+  # narrow fetch on, so the narrow arm loads one, undone when the test exits. The full arm runs
+  # on decree's test build as it is, with no protocol consolidated: a page looks each type's
+  # implementations up once, not once an event (see "a page on protocols that are not
+  # consolidated"). `assert_fetch/2` pins which fetch each page took.
+  defp build!(:narrow), do: Decree.ConsolidatedUpcasters.consolidate!()
 
   defp build!(:full) do
-    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
-    identity_upcaster!(Decree.DecisionFixtures.Claimed)
     assert Decree.Event.Upcaster.__protocol__(:impls) == :not_consolidated
-  end
-
-  # An upcaster for `event` that answers it unchanged, removed when the test exits, so no
-  # later test's consolidated protocol lists it.
-  defp identity_upcaster!(event) do
-    impl = Module.concat(Decree.Event.Upcaster, event)
-    refute Code.ensure_loaded?(impl)
-
-    Code.eval_quoted(
-      quote do
-        defimpl Decree.Event.Upcaster, for: unquote(event) do
-          def upcast(event, _metadata), do: event
-        end
-      end
-    )
-
-    on_exit(fn ->
-      :code.purge(impl)
-      :code.delete(impl)
-      :code.purge(impl)
-    end)
+    assert Decree.Serialization.JsonDecoder.__protocol__(:impls) == :not_consolidated
   end
 
   # A narrow page asks for `Claimed`'s narrow row: its `narrow:` is set and does not list the
