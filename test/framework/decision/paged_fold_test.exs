@@ -1171,6 +1171,67 @@ defmodule Decree.Decision.PagedFoldTest do
     end
   end
 
+  describe "a decision's whole read on protocols that are not consolidated" do
+    setup do
+      start!(App)
+      :ok
+    end
+
+    # The same lookups as a page's (see "a page on protocols that are not consolidated"), on a
+    # decision read whole: each read looks each implementation up once, not once an event.
+    test "looks each implementation up once a read, not once an event" do
+      refute Decree.Event.Upcaster.__protocol__(:consolidated?)
+      refute Decree.Serialization.JsonDecoder.__protocol__(:consolidated?)
+
+      scope = scope()
+      seed_many(scope, 50)
+
+      # The process that sends the reads, which also decodes and upcasts them.
+      test = self()
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:decree, :event_store, :read_query, :start],
+        fn _event, _measurements, %{application: App}, _config ->
+          send(test, {:reader, self()})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      lookups =
+        lookups(fn ->
+          assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                   dispatch(App, command(Whole, scope))
+
+          assert length(state) == 51
+        end)
+
+      :telemetry.detach(id)
+      assert [reader] = readers() |> Enum.uniq()
+
+      spans = spans(App)
+      assert page_sizes(spans) == []
+      assert paged?(spans) == [false]
+      assert spans.queries >= 1
+
+      # One lookup of each a read at most, however many events it reads.
+      assert %{} = reader_lookups = Map.get(lookups, reader)
+      assert Map.keys(reader_lookups) |> Enum.sort() == Enum.sort(@misses)
+      for {_impl, count} <- reader_lookups, do: assert(count <= spans.queries)
+    end
+  end
+
+  defp readers do
+    receive do
+      {:reader, pid} -> [pid | readers()]
+    after
+      0 -> []
+    end
+  end
+
   # The lookups `fun` made of each of `@misses` through `Code.ensure_compiled/1`, the lookup an
   # unconsolidated protocol makes, counted per process and implementation. A process cannot
   # receive its own trace, so a collector does.
