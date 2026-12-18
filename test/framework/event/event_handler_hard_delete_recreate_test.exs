@@ -80,6 +80,13 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
   @store HardDeleteApp.FrameworkEventStore
 
+  # A wait for a positive signal (a handled event, a filled buffer) ends on the signal, so its
+  # bound is spent only when a test fails. It takes the suite's bound for such waits
+  # (`config/test.exs`), not a shorter one: under load, delivery (subscribe, the notification's
+  # read, a catch-up read, the handler's upcast) has stalled past 2 s and delivered after
+  # (sparklespace/sparklespace#11057).
+  @positive_wait Application.compile_env!(:ex_unit, :assert_receive_timeout)
+
   setup do
     start_supervised!(HardDeleteApp)
 
@@ -131,7 +138,7 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
       append(stream, [1, 2, 3])
 
-      Wait.until(1_000, fn ->
+      Wait.until(@positive_wait, fn ->
         assert %{batch_buffer: [_, _, _]} = :sys.get_state(handler)
       end)
 
@@ -173,7 +180,7 @@ defmodule Decree.Event.EventHandlerHardDeleteRecreateTest do
 
   # The markers `handler` handled, in order, until `count` arrived or `timeout` passed
   # without one.
-  defp handled(handler, count, timeout \\ 2_000, acc \\ [])
+  defp handled(handler, count, timeout \\ @positive_wait, acc \\ [])
 
   defp handled(_handler, count, _timeout, acc) when count <= 0, do: acc
 
