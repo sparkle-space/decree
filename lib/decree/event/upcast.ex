@@ -3,6 +3,7 @@ defmodule Decree.Event.Upcast do
 
   alias Decree.Event.Upcaster
   alias Decree.EventStore.RecordedEvent
+  alias Decree.ProtocolCache
 
   def upcast_event_stream(event_stream, opts \\ [])
 
@@ -17,6 +18,9 @@ defmodule Decree.Event.Upcast do
 
     enriched_metadata = RecordedEvent.enrich_metadata(event, opts)
 
-    %RecordedEvent{event | data: Upcaster.upcast(data, enriched_metadata)}
+    # `Upcaster.upcast/2`, its implementation looked up through `Decree.ProtocolCache`.
+    upcaster = ProtocolCache.impl_for!(Upcaster, data)
+
+    %RecordedEvent{event | data: upcaster.upcast(data, enriched_metadata)}
   end
 end

@@ -5,6 +5,7 @@ if Code.ensure_loaded?(Jason) do
     """
 
     alias Decree.EventStore.TypeProvider
+    alias Decree.ProtocolCache
     alias Decree.Serialization.JsonDecoder
     alias Decree.Serialization.Serializer
 
@@ -40,8 +41,11 @@ if Code.ensure_loaded?(Jason) do
       |> Jason.decode!()
       |> top_level_fields(type)
       |> to_struct(type)
-      |> JsonDecoder.decode()
+      |> decode()
     end
+
+    # `JsonDecoder.decode/1`, its implementation looked up through `Decree.ProtocolCache`.
+    defp decode(data), do: ProtocolCache.impl_for!(JsonDecoder, data).decode(data)
 
     defp top_level_fields(data, nil), do: data
 

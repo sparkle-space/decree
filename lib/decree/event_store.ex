@@ -35,6 +35,7 @@ defmodule Decree.EventStore do
   alias Decree.Application
   alias Decree.Event.Upcast
   alias Decree.EventStore.{EventData, RecordedEvent, SnapshotData, TypeProvider}
+  alias Decree.ProtocolCache
   alias Decree.Store.Config, as: StoreConfig
   alias Decree.Store.ReadResult
 
@@ -225,27 +226,33 @@ defmodule Decree.EventStore do
   # decode to a struct with an upcaster other than `Any` is dropped whole and fetched again
   # without `narrow:`, under the same snapshot, as `read_query_narrow/4` does a read: two spans,
   # the first stopping with no `error`.
+  #
+  # The page is decoded and upcast under one `Decree.ProtocolCache.cached/1`, so a build that
+  # does not consolidate protocols looks each type's `Decree.Serialization.JsonDecoder` and
+  # `Decree.Event.Upcaster` up once a page, not once an event, inside the transaction.
   def read_bodies_narrow(application, positions, opts, narrow) do
-    read =
-      if is_nil(narrow) do
-        mapped_bodies(application, positions, opts)
-      else
-        case mapped_bodies(application, positions, opts ++ [narrow: narrow]) do
-          {:ok, events} = read ->
-            if narrow_upcast?(events, Keyword.fetch!(narrow, :wide_types)),
-              do: mapped_bodies(application, positions, opts),
-              else: read
+    ProtocolCache.cached(fn ->
+      read =
+        if is_nil(narrow) do
+          mapped_bodies(application, positions, opts)
+        else
+          case mapped_bodies(application, positions, opts ++ [narrow: narrow]) do
+            {:ok, events} = read ->
+              if narrow_upcast?(events, Keyword.fetch!(narrow, :wide_types)),
+                do: mapped_bodies(application, positions, opts),
+                else: read
 
-          other ->
-            other
+            other ->
+              other
+          end
         end
+
+      with {:ok, events} <- read do
+        upcast_opts = [additional_metadata: %{application: application}]
+
+        {:ok, Upcast.upcast_event_stream(events, upcast_opts)}
       end
-
-    with {:ok, events} <- read do
-      upcast_opts = [additional_metadata: %{application: application}]
-
-      {:ok, Upcast.upcast_event_stream(events, upcast_opts)}
-    end
+    end)
   end
 
   defp mapped_bodies(application, positions, opts) do
