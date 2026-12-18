@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+## 0.10.5 (2026-12-18)
+
 - **Fixed: an aggregate's append, and its rehydration, look each type's protocol implementations up once, not once per event, in a build that does not consolidate protocols.** An unconsolidated protocol asks the code server every time it dispatches on a value whose type has no implementation. An append made two such calls per event, for its `Decree.Event.PersonalFields` declaration and its `Decree.Event.Tags`, and a rehydration three, for the `Decree.Serialization.JsonDecoder` of its data and of its metadata and for its `Decree.Event.Upcaster`. Under load a 100-event append took seconds, and the rehydration of 201 events most of a 30 s call. `Decree.Event.Append.prepare/4`, which every framework append runs, aggregate and decision alike, and the aggregate's fold over `Decree.EventStore.stream_forward/4`'s stream now run with a memo, for that append or that rehydration only, of each protocol's implementation per type, as a decision's read and a paged fold's page have since 0.10.4. A build that consolidates protocols (Mix's default) dispatches as before, and so does a caller that enumerates `stream_forward/4` itself. The same events, tags, personal-field handling, errors and telemetry come out. Nothing in the API or the store schema changes.
 
 ## 0.10.4 (2026-12-18)
