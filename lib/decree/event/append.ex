@@ -8,6 +8,7 @@ defmodule Decree.Event.Append do
   alias Decree.EventStore.EventData
   alias Decree.PersonalFields
   alias Decree.PersonalFields.RedactedError
+  alias Decree.ProtocolCache
   alias Decree.UUID
 
   @kind_prefix "command_kind:"
@@ -79,6 +80,15 @@ defmodule Decree.Event.Append do
     framework_tags = framework_tags(context)
     fence = PersonalFields.metadata_fence(application, event_data)
 
+    # Under one `Decree.ProtocolCache.cached/1`, so a build that does not consolidate protocols
+    # looks each type's `Decree.Event.PersonalFields` and `Decree.Event.Tags` up once an append,
+    # not once an event.
+    ProtocolCache.cached(fn ->
+      prepare_each(application, stream_uuid, event_data, context, framework_tags, fence)
+    end)
+  end
+
+  defp prepare_each(application, stream_uuid, event_data, context, framework_tags, fence) do
     event_data
     |> Enum.reduce_while([], fn %EventData{} = data, prepared ->
       with {:ok, resolved, plan} <- PersonalFields.resolve_append(application, data, fence),
@@ -177,7 +187,8 @@ defmodule Decree.Event.Append do
   defp tags(%EventData{data: event, metadata: metadata}, %ExecutionContext{command: command}) do
     tag_context = %TagContext{metadata: metadata, command: command}
 
-    case Tags.tags(event, tag_context) do
+    # `Tags.tags/2`, its implementation looked up through `Decree.ProtocolCache`.
+    case ProtocolCache.impl_for!(Tags, event).tags(event, tag_context) do
       {:ok, tags} when is_list(tags) ->
         with {:ok, required_tag_kinds} <- RequiredTags.required(event, tag_context),
              :ok <- has_command_tag(required_tag_kinds, command) do

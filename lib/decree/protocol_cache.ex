@@ -14,6 +14,20 @@ defmodule Decree.ProtocolCache do
   # protocol is not consolidated, and from the protocol itself otherwise. A consolidated
   # protocol dispatches with no lookup, so it is never memoized.
   #
+  # The paths that run under `cached/1`, each for one call:
+  #
+  #   * a decision's or rule's read, `Decree.EventStore.read_query_narrow/4`, and a paged
+  #     fold's page, `Decree.EventStore.read_bodies_narrow/4`: their decoding
+  #     (`Decree.Serialization.JsonDecoder`, data and metadata) and upcasting
+  #     (`Decree.Event.Upcaster`);
+  #   * an append's preparation, `Decree.Event.Append.prepare/4`, which every framework append
+  #     reaches: each event's `Decree.Event.PersonalFields` declaration and `Decree.Event.Tags`;
+  #   * an aggregate's rehydration, the fold in `Decree.Aggregates.AggregateStateBuilder` over
+  #     `Decree.EventStore.stream_forward/4`'s stream. That stream is lazy: the store decodes a
+  #     batch, and the stream upcasts an event, only as it is enumerated, so the memo wraps the
+  #     fold that enumerates it, not the call that builds it. A caller enumerating
+  #     `stream_forward/4` itself dispatches with no memo, as the protocol does.
+  #
   # The memo lives only for `fun`, never past it: code can load an implementation, or purge
   # one, between two reads (a recompile in a shell, a test that defines one), and a memo held
   # longer would answer the old one.

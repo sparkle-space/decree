@@ -91,6 +91,9 @@ defmodule Decree.Aggregates.ProtocolLookupsTest do
                  )
       end)
 
+    # The memo lives for one append, never in the aggregate's process after.
+    refute memo?(appender)
+
     ProcessHelper.shutdown_aggregate(DefaultApp, ExampleAggregate, aggregate_uuid)
 
     # One rehydration of the same events, in the new aggregate's process.
@@ -120,6 +123,15 @@ defmodule Decree.Aggregates.ProtocolLookupsTest do
 
     assert %ExampleAggregate{last_index: @events} =
              Aggregate.aggregate_state(DefaultApp, ExampleAggregate, aggregate_uuid, @timeout)
+
+    # The memo lives for one rehydration, never in the aggregate's process after.
+    refute memo?(reloader)
+  end
+
+  defp memo?(pid) do
+    {:dictionary, dictionary} = Process.info(pid, :dictionary)
+
+    List.keymember?(dictionary, {Decree.ProtocolCache, :impls}, 0)
   end
 
   defp aggregate_pid(aggregate_uuid) do

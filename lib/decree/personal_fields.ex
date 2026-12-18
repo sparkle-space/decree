@@ -80,6 +80,7 @@ defmodule Decree.PersonalFields do
   alias Decree.PersonalFields.Envelope
   alias Decree.PersonalFields.Lookup
   alias Decree.PersonalFields.RedactedError
+  alias Decree.ProtocolCache
 
   @type answers :: %{optional(term) => {:ok, String.t(), binary} | :erased | :unknown}
 
@@ -141,7 +142,7 @@ defmodule Decree.PersonalFields do
   end
 
   defp decrypt_recorded(application, %RecordedEvent{} = event, answers) do
-    case Protocol.declaration(event.data) do
+    case declaration_of(event.data) do
       nil ->
         {:ok, event, answers}
 
@@ -173,7 +174,7 @@ defmodule Decree.PersonalFields do
   # to encrypt: `nil` for an event with no declaration, else a list holding keys, for
   # `encrypt_append/3` only.
   def resolve_append(application, %EventData{} = event_data, fence) do
-    declaration = Protocol.declaration(event_data.data)
+    declaration = declaration_of(event_data.data)
 
     with :ok <- check_fence(event_data.metadata, declaration, fence) do
       case declaration do
@@ -423,7 +424,7 @@ defmodule Decree.PersonalFields do
   @spec decrypt_fold_event(Application.t(), RecordedEvent.t(), answers) ::
           {:ok, struct, answers} | {:error, :key_unknown}
   def decrypt_fold_event(application, %RecordedEvent{} = event, answers) do
-    case Protocol.declaration(event.data) do
+    case declaration_of(event.data) do
       nil -> {:ok, event.data, answers}
       %Declaration{} = declaration -> decrypt_fields(application, event, declaration, answers)
     end
@@ -760,6 +761,11 @@ defmodule Decree.PersonalFields do
   defp value(map, form), do: Map.get(map, form)
 
   # Not loaded is not the same as not exported, and a module read too early must not skip this.
+  # `Decree.Event.PersonalFields.declaration/1`, its implementation looked up through
+  # `Decree.ProtocolCache`: once a type inside a `cached/1` (an append, a rehydration), as the
+  # protocol does outside one.
+  defp declaration_of(data), do: ProtocolCache.impl_for!(Protocol, data).declaration(data)
+
   defp exports?(module, function) do
     Code.ensure_loaded?(module) and function_exported?(module, function, 0)
   end
