@@ -6,6 +6,7 @@ defmodule Decree.Aggregates.AggregateStateBuilder do
   alias Decree.EventStore.SnapshotData
   alias Decree.PersonalFields
   alias Decree.PersonalFields.RedactedError
+  alias Decree.ProtocolCache
   alias Decree.Snapshotting
   alias Decree.Store.UnknownEventTypeError
   alias Decree.Telemetry
@@ -177,6 +178,15 @@ defmodule Decree.Aggregates.AggregateStateBuilder do
     %{state | aggregate_version: stream_version, aggregate_state: aggregate_state}
   end
 
+  defp fold_event_stream(event_stream, state, fold, answers) do
+    Enum.reduce_while(event_stream, {state, 0, answers}, fn event, {state, count, answers} ->
+      case apply_event(event, state, fold, answers) do
+        {:ok, state, answers} -> {:cont, {state, count + 1, answers}}
+        {:error, :key_unknown} = error -> {:halt, error}
+      end
+    end)
+  end
+
   # Rebuild aggregate state from a `Stream` of its events.
   defp rebuild_from_event_stream(event_stream, %Aggregate{} = state, answers) do
     telemetry_prefix = [:decree, :aggregate, :populate]
@@ -185,14 +195,15 @@ defmodule Decree.Aggregates.AggregateStateBuilder do
 
     # The stream is lazy: an event of a type this release does not know raises as the fold
     # pulls it, from the store's read, before any `apply/2` sees it.
+    #
+    # The store decodes each batch, and `Decree.EventStore.stream_forward/4` upcasts each event,
+    # only as the fold pulls them, so the fold runs under one `Decree.ProtocolCache.cached/1`: a
+    # build that does not consolidate protocols looks each type's
+    # `Decree.Serialization.JsonDecoder` and `Decree.Event.Upcaster` up once a rehydration, not
+    # once an event. The memo ends with the fold.
     result =
       try do
-        Enum.reduce_while(event_stream, {state, 0, answers}, fn event, {state, count, answers} ->
-          case apply_event(event, state, fold, answers) do
-            {:ok, state, answers} -> {:cont, {state, count + 1, answers}}
-            {:error, :key_unknown} = error -> {:halt, error}
-          end
-        end)
+        ProtocolCache.cached(fn -> fold_event_stream(event_stream, state, fold, answers) end)
       rescue
         error in UnknownEventTypeError -> {:error, :unknown_event_type, error}
       end
