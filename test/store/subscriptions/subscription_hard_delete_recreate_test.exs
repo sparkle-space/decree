@@ -1737,9 +1737,24 @@ defmodule Decree.Store.Subscriptions.SubscriptionHardDeleteRecreateTest do
     end
   end
 
+  # The lock waits of backends connected to the test's own database. `pg_locks` lists the
+  # whole cluster's, so a run beside this one on the same server (another
+  # `MIX_TEST_PARTITION`, another suite) would otherwise count its own, and the commit would
+  # go before the ack waits. The waiter's database is read from `pg_stat_activity`, not
+  # `pg_locks.database`: the ack waits on the deleter's `transactionid` lock, whose
+  # `database` is NULL (sparklespace/sparklespace#11074).
   defp waiting_locks(conn) do
     %Postgrex.Result{rows: [[count]]} =
-      Postgrex.query!(conn, "SELECT count(*) FROM pg_locks WHERE NOT granted", [])
+      Postgrex.query!(
+        conn,
+        """
+        SELECT count(*) FROM pg_locks l
+        JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE NOT l.granted
+          AND a.datname = current_database()
+        """,
+        []
+      )
 
     count
   end
