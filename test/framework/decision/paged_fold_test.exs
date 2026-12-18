@@ -308,8 +308,8 @@ defmodule Decree.Decision.PagedFoldTest do
   # 5,000 at a time, in one `REPEATABLE READ, READ ONLY` transaction, and answers what the same
   # decision answers on a whole read, but for the order of its refusals beside an event it
   # cannot read: it decides `max_events` and the index and activation checks on the positions,
-  # before it reads any event. Some tests load consolidated protocols (`JsonDecoder` and the
-  # upcaster protocol), which are global, so this case is never async.
+  # before it reads any event. Some tests load the consolidated upcaster protocol, and some
+  # trace every process's protocol lookups; both are global, so this case is never async.
   use Decree.DecisionStoreCase
 
   alias Decree.Commands.ExecutionResult
