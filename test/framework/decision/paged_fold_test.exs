@@ -1135,6 +1135,119 @@ defmodule Decree.Decision.PagedFoldTest do
     end
   end
 
+  describe "a page on protocols that are not consolidated" do
+    # decree's test build does not consolidate protocols, as a consumer's build that turns
+    # consolidation off does not. Unconsolidated, a protocol looks a value's implementation up
+    # with `Code.ensure_compiled/1`, and a lookup that finds none (a type that falls back to
+    # `Any`) asks the code server, every time. `Claimed` has neither a decoder nor an upcaster,
+    # and its metadata decodes to a map, which has no decoder either.
+    @misses [
+      Module.concat(Decree.Event.Upcaster, Claimed),
+      Module.concat(Decree.Serialization.JsonDecoder, Claimed),
+      Module.concat(Decree.Serialization.JsonDecoder, Map)
+    ]
+
+    setup do
+      start!(App)
+      :ok
+    end
+
+    test "looks each implementation up once a page, not once an event" do
+      refute Decree.Event.Upcaster.__protocol__(:consolidated?)
+      refute Decree.Serialization.JsonDecoder.__protocol__(:consolidated?)
+      for impl <- @misses, do: refute(Code.ensure_loaded?(impl))
+
+      # The probe sees a lookup: each protocol called once looks up once.
+      test = self()
+
+      assert %{^test => control} =
+               lookups(fn ->
+                 Decree.Serialization.JsonDecoder.decode(%Claimed{})
+                 Decree.Serialization.JsonDecoder.decode(%{})
+                 Decree.Event.Upcaster.upcast(%Claimed{}, %{})
+               end)
+
+      assert control == Map.new(@misses, &{&1, 1})
+
+      scope = scope()
+      seed_many(scope, 50)
+
+      # The process that reads the page, which also decodes and upcasts it. Any other process,
+      # such as a subscription catching up on the events just seeded, is not counted.
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:decree, :event_store, :read_bodies, :start],
+        fn _event, _measurements, %{application: App}, _config ->
+          send(test, {:page_reader, self()})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      lookups =
+        lookups(fn ->
+          assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                   dispatch(App, command(Paged, scope))
+
+          assert length(state) == 51
+        end)
+
+      assert_received {:page_reader, reader}
+      refute_received {:page_reader, _reader}
+
+      spans = spans(App)
+      assert page_sizes(spans) == [50]
+      assert_fetch(spans, :full)
+      assert Map.get(lookups, reader) == Map.new(@misses, &{&1, 1})
+    end
+  end
+
+  # The lookups `fun` made of each of `@misses` through `Code.ensure_compiled/1`, the lookup an
+  # unconsolidated protocol makes, counted per process and implementation. A process cannot
+  # receive its own trace, so a collector does.
+  defp lookups(fun) do
+    collector = spawn_link(fn -> collect_lookups(%{}) end)
+    session = :trace.session_create(:paged_fold_lookups, collector, [])
+
+    try do
+      spec = for impl <- @misses, do: {[impl], [], []}
+      1 = :trace.function(session, {Code, :ensure_compiled, 1}, spec, [:local])
+      :trace.process(session, :all, true, [:call])
+
+      fun.()
+
+      :trace.process(session, :all, false, [:call])
+      ref = :trace.delivered(session, :all)
+
+      receive do
+        {:trace_delivered, :all, ^ref} -> :ok
+      end
+
+      send(collector, {:lookups, self()})
+
+      receive do
+        {:lookups, lookups} -> lookups
+      end
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  defp collect_lookups(acc) do
+    receive do
+      {:trace, pid, :call, {Code, :ensure_compiled, [impl]}} ->
+        acc
+        |> Map.update(pid, %{impl => 1}, &Map.update(&1, impl, 1, fn n -> n + 1 end))
+        |> collect_lookups()
+
+      {:lookups, pid} ->
+        send(pid, {:lookups, acc})
+    end
+  end
+
   describe "a store module not made with `use Decree.Store`" do
     test "reads a paged decision whole, with no transaction, and answers the same" do
       start!(App)
