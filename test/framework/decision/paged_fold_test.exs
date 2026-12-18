@@ -352,9 +352,10 @@ defmodule Decree.Decision.PagedFoldTest do
   # The tests that fold a page of 5,000 events run once for each fetch a page can take: narrow,
   # as a consumer's build reads, and in full. Only a consolidated upcaster protocol turns the
   # narrow fetch on, so the narrow arm loads one, undone when the test exits. The full arm runs
-  # on decree's test build as it is, with no protocol consolidated: a page looks each type's
-  # implementations up once, not once an event (see "a page on protocols that are not
-  # consolidated"). `assert_fetch/2` pins which fetch each page took.
+  # on decree's test build as it is, with no protocol consolidated: a page, and the whole read
+  # `both/2` compares it with, look each type's implementations up once, not once an event (see
+  # the two "on protocols that are not consolidated" cases). `assert_fetch/2` pins which fetch
+  # each page took.
   defp build!(:narrow), do: Decree.ConsolidatedUpcasters.consolidate!()
 
   defp build!(:full) do
