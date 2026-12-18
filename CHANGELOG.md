@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+## 0.10.4 (2026-12-18)
+
 - **Fixed: a decision's read, and each page of a paged fold, looks each type's protocol implementations up once, not once per event, in a build that does not consolidate protocols.** An unconsolidated protocol asks the code server every time it dispatches on a value whose type has no implementation. A read made three such calls per event, for the `Decree.Serialization.JsonDecoder` of its data and of its metadata and for its `Decree.Event.Upcaster`. Under load, a 5,000-event page could outlast the store's `timeout`, inside the paged attempt's transaction, and a 5,000-event whole read could outlast the dispatch's timeout. A decision's or rule's read, and a paged fold's page, now decode and upcast with a memo, for that read only, of each protocol's implementation per type. A build that consolidates protocols (Mix's default) dispatches as before, and so does every other read. Nothing in the API or the store schema changes.
 
 ## 0.10.3 (2026-12-15)
