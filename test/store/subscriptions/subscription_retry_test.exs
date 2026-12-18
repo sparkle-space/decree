@@ -588,9 +588,22 @@ defmodule Decree.Store.Subscriptions.SubscriptionRetryTest do
     assert Registry.lookup(Standby.registry(event_store), {:standby, id}) == []
   end
 
+  # The advisory locks held in the test's own database. `pg_locks` lists the whole
+  # cluster's, so a run beside this one on the same server (another `MIX_TEST_PARTITION`,
+  # another suite) would otherwise count its own: the zero-lock barrier never passes, and
+  # the parked timer fires and takes the lock while it waits
+  # (sparklespace/sparklespace#11070).
   defp advisory_locks(conn) do
     %Postgrex.Result{rows: [[count]]} =
-      Postgrex.query!(conn, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'", [])
+      Postgrex.query!(
+        conn,
+        """
+        SELECT count(*) FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        """,
+        []
+      )
 
     count
   end
