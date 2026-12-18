@@ -13,6 +13,26 @@ defmodule Decree.Aggregates.EventPersistenceTest do
   # here waits up to 30 s.
   @timeout 30_000
 
+  # decree's own test build does not consolidate protocols, and an unconsolidated protocol asks
+  # the code server for a type's implementation on every dispatch that finds none. Each event
+  # appended dispatches `Decree.Event.Tags` and `Decree.Event.PersonalFields`, and each event
+  # read back `Decree.Serialization.JsonDecoder` (data and metadata) and `Decree.Event.Upcaster`,
+  # none of which `ExampleAggregate`'s events implement. On a loaded host each lookup took 12 to
+  # 39 ms, so a 100-event append took 3.0 to 7.8 s and the reload of 201 events 14 to 22 s, near
+  # the calls' 30 s bound. A consumer's build consolidates them, so dispatch asks nobody, as here.
+  # Loaded once for the module (this file is not async), as consolidating scans the code path.
+  setup_all do
+    Enum.each(
+      [
+        Decree.Event.Tags,
+        Decree.Event.PersonalFields,
+        Decree.Serialization.JsonDecoder,
+        Decree.Event.Upcaster
+      ],
+      &Decree.ConsolidatedUpcasters.consolidate!/1
+    )
+  end
+
   setup do
     start_supervised!(DefaultApp)
     :ok
