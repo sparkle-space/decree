@@ -308,8 +308,8 @@ defmodule Decree.Decision.PagedFoldTest do
   # 5,000 at a time, in one `REPEATABLE READ, READ ONLY` transaction, and answers what the same
   # decision answers on a whole read, but for the order of its refusals beside an event it
   # cannot read: it decides `max_events` and the index and activation checks on the positions,
-  # before it reads any event. Some tests load consolidated protocols (`JsonDecoder` and the
-  # upcaster protocol), which are global, so this case is never async.
+  # before it reads any event. Some tests load the consolidated upcaster protocol, and some
+  # trace every process's protocol lookups; both are global, so this case is never async.
   use Decree.DecisionStoreCase
 
   alias Decree.Commands.ExecutionResult
@@ -350,50 +350,17 @@ defmodule Decree.Decision.PagedFoldTest do
   end
 
   # The tests that fold a page of 5,000 events run once for each fetch a page can take: narrow,
-  # as a consumer's build reads, and in full. decree's test build does not consolidate
-  # protocols, and unconsolidated, `Decree.Serialization.JsonDecoder` and `Decree.Event.Upcaster`
-  # look up an event's implementation with `Code.ensure_compiled/1`. A lookup that finds none,
-  # `Claimed`'s upcaster, searches the code path through the code server: once for every event
-  # of the page, inside the paged attempt's transaction. On a loaded host that takes seconds to
-  # minutes, past the clocks these tests pin: the store's timeout (2,000 ms on `PageBoundApp`,
-  # 15,000 ms on `App`) and the test's own 60 s.
-  #
-  # So both fetches load the consolidated `JsonDecoder`, whose dispatch is the same and
-  # makes no call. The narrow fetch loads the consolidated upcaster protocol too, which turns
-  # it on. The full fetch needs that protocol unconsolidated, so it gives `Claimed` an upcaster
-  # for the test, which answers the event unchanged, as `Any`'s does: the lookup then finds a
-  # loaded module and makes no call. `assert_fetch/2` pins which fetch each page took. Each is
-  # undone when the test exits.
-  defp build!(:narrow) do
-    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
-    Decree.ConsolidatedUpcasters.consolidate!()
-  end
+  # as a consumer's build reads, and in full. Only a consolidated upcaster protocol turns the
+  # narrow fetch on, so the narrow arm loads one, undone when the test exits. The full arm runs
+  # on decree's test build as it is, with no protocol consolidated: a page, and the whole read
+  # `both/2` compares it with, look each type's implementations up once, not once an event (see
+  # the two "on protocols that are not consolidated" cases). `assert_fetch/2` pins which fetch
+  # each page took.
+  defp build!(:narrow), do: Decree.ConsolidatedUpcasters.consolidate!()
 
   defp build!(:full) do
-    Decree.ConsolidatedUpcasters.consolidate!(Decree.Serialization.JsonDecoder)
-    identity_upcaster!(Decree.DecisionFixtures.Claimed)
     assert Decree.Event.Upcaster.__protocol__(:impls) == :not_consolidated
-  end
-
-  # An upcaster for `event` that answers it unchanged, removed when the test exits, so no
-  # later test's consolidated protocol lists it.
-  defp identity_upcaster!(event) do
-    impl = Module.concat(Decree.Event.Upcaster, event)
-    refute Code.ensure_loaded?(impl)
-
-    Code.eval_quoted(
-      quote do
-        defimpl Decree.Event.Upcaster, for: unquote(event) do
-          def upcast(event, _metadata), do: event
-        end
-      end
-    )
-
-    on_exit(fn ->
-      :code.purge(impl)
-      :code.delete(impl)
-      :code.purge(impl)
-    end)
+    assert Decree.Serialization.JsonDecoder.__protocol__(:impls) == :not_consolidated
   end
 
   # A narrow page asks for `Claimed`'s narrow row: its `narrow:` is set and does not list the
@@ -1132,6 +1099,180 @@ defmodule Decree.Decision.PagedFoldTest do
       assert [page] = paged_spans.pages
       assert page.positions == 2
       refute Keyword.has_key?(page.opts, :narrow)
+    end
+  end
+
+  describe "a page on protocols that are not consolidated" do
+    # decree's test build does not consolidate protocols, as a consumer's build that turns
+    # consolidation off does not. Unconsolidated, a protocol looks a value's implementation up
+    # with `Code.ensure_compiled/1`, and a lookup that finds none (a type that falls back to
+    # `Any`) asks the code server, every time. `Claimed` has neither a decoder nor an upcaster,
+    # and its metadata decodes to a map, which has no decoder either.
+    @misses [
+      Module.concat(Decree.Event.Upcaster, Claimed),
+      Module.concat(Decree.Serialization.JsonDecoder, Claimed),
+      Module.concat(Decree.Serialization.JsonDecoder, Map)
+    ]
+
+    setup do
+      start!(App)
+      :ok
+    end
+
+    test "looks each implementation up once a page, not once an event" do
+      refute Decree.Event.Upcaster.__protocol__(:consolidated?)
+      refute Decree.Serialization.JsonDecoder.__protocol__(:consolidated?)
+      for impl <- @misses, do: refute(Code.ensure_loaded?(impl))
+
+      # The probe sees a lookup: each protocol called once looks up once.
+      test = self()
+
+      assert %{^test => control} =
+               lookups(fn ->
+                 Decree.Serialization.JsonDecoder.decode(%Claimed{})
+                 Decree.Serialization.JsonDecoder.decode(%{})
+                 Decree.Event.Upcaster.upcast(%Claimed{}, %{})
+               end)
+
+      assert control == Map.new(@misses, &{&1, 1})
+
+      scope = scope()
+      seed_many(scope, 50)
+
+      # The process that reads the page, which also decodes and upcasts it. Any other process,
+      # such as a subscription catching up on the events just seeded, is not counted.
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:decree, :event_store, :read_bodies, :start],
+        fn _event, _measurements, %{application: App}, _config ->
+          send(test, {:page_reader, self()})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      lookups =
+        lookups(fn ->
+          assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                   dispatch(App, command(Paged, scope))
+
+          assert length(state) == 51
+        end)
+
+      assert_received {:page_reader, reader}
+      refute_received {:page_reader, _reader}
+
+      spans = spans(App)
+      assert page_sizes(spans) == [50]
+      assert_fetch(spans, :full)
+      assert Map.get(lookups, reader) == Map.new(@misses, &{&1, 1})
+    end
+  end
+
+  describe "a decision's whole read on protocols that are not consolidated" do
+    setup do
+      start!(App)
+      :ok
+    end
+
+    # The same lookups as a page's (see "a page on protocols that are not consolidated"), on a
+    # decision read whole: each read looks each implementation up once, not once an event.
+    test "looks each implementation up once a read, not once an event" do
+      refute Decree.Event.Upcaster.__protocol__(:consolidated?)
+      refute Decree.Serialization.JsonDecoder.__protocol__(:consolidated?)
+
+      scope = scope()
+      seed_many(scope, 50)
+
+      # The process that sends the reads, which also decodes and upcasts them.
+      test = self()
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:decree, :event_store, :read_query, :start],
+        fn _event, _measurements, %{application: App}, _config ->
+          send(test, {:reader, self()})
+        end,
+        nil
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+
+      lookups =
+        lookups(fn ->
+          assert {:ok, %ExecutionResult{aggregate_state: state}} =
+                   dispatch(App, command(Whole, scope))
+
+          assert length(state) == 51
+        end)
+
+      :telemetry.detach(id)
+      assert [reader] = readers() |> Enum.uniq()
+
+      spans = spans(App)
+      assert page_sizes(spans) == []
+      assert paged?(spans) == [false]
+      assert spans.queries >= 1
+
+      # One lookup of each a read at most, however many events it reads.
+      assert %{} = reader_lookups = Map.get(lookups, reader)
+      assert Map.keys(reader_lookups) |> Enum.sort() == Enum.sort(@misses)
+      for {_impl, count} <- reader_lookups, do: assert(count <= spans.queries)
+    end
+  end
+
+  defp readers do
+    receive do
+      {:reader, pid} -> [pid | readers()]
+    after
+      0 -> []
+    end
+  end
+
+  # The lookups `fun` made of each of `@misses` through `Code.ensure_compiled/1`, the lookup an
+  # unconsolidated protocol makes, counted per process and implementation. A process cannot
+  # receive its own trace, so a collector does.
+  defp lookups(fun) do
+    collector = spawn_link(fn -> collect_lookups(%{}) end)
+    session = :trace.session_create(:paged_fold_lookups, collector, [])
+
+    try do
+      spec = for impl <- @misses, do: {[impl], [], []}
+      1 = :trace.function(session, {Code, :ensure_compiled, 1}, spec, [:local])
+      :trace.process(session, :all, true, [:call])
+
+      fun.()
+
+      :trace.process(session, :all, false, [:call])
+      ref = :trace.delivered(session, :all)
+
+      receive do
+        {:trace_delivered, :all, ^ref} -> :ok
+      end
+
+      send(collector, {:lookups, self()})
+
+      receive do
+        {:lookups, lookups} -> lookups
+      end
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  defp collect_lookups(acc) do
+    receive do
+      {:trace, pid, :call, {Code, :ensure_compiled, [impl]}} ->
+        acc
+        |> Map.update(pid, %{impl => 1}, &Map.update(&1, impl, 1, fn n -> n + 1 end))
+        |> collect_lookups()
+
+      {:lookups, pid} ->
+        send(pid, {:lookups, acc})
     end
   end
 
