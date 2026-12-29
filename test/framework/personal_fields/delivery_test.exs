@@ -600,10 +600,10 @@ defmodule Decree.PersonalFields.DeliveryTest do
       assert inspect(:sys.get_status(pid), limit: :infinity) =~ ~s(handler_state: "kept-state")
     end
 
-    test "format_status/1 answers what it was given" do
+    test "format_status/1 answers the state it was given, and an empty log" do
       status = %{state: %Decree.Event.Handler{handler_state: "kept"}, log: [:kept]}
 
-      assert Decree.Event.Handler.format_status(status) == status
+      assert Decree.Event.Handler.format_status(status) == %{status | log: []}
     end
 
     test "a later failure shows its reason as before", %{stream: stream} do
