@@ -2153,19 +2153,37 @@ defmodule Decree.Event.Handler do
     end
   end
 
-  # `:sys.get_status/1` and a crash report print this. A pending `retry_wait` is shown as it
-  # stands: it holds no handler state, only refs, closures (printed without what they capture),
-  # and `RecordedEvent`s and `{:events, _}` messages that are never decrypted, so a personal
-  # field in them is ciphertext.
+  # `:sys.get_status/1` and a crash report print this. The last message is a delivery of whole
+  # events, so only their numbers are shown, as an aggregate's command is left out. On an exit
+  # or a throw, no other line says which events the reader was given. A pending `retry_wait` is
+  # shown as it stands: it holds no handler state, only refs, closures (printed without what
+  # they capture), and `RecordedEvent`s and `{:events, _}` messages that are never decrypted, so
+  # a personal field in them is ciphertext.
   @doc false
   @impl GenServer
-  def format_status(%{state: %Handler{sensitive_state: true} = state} = status) do
+  def format_status(status) do
     status
-    |> Map.put(:state, %Handler{state | handler_state: :redacted})
-    |> Map.replace(:log, [])
+    |> redact_status(:state, fn
+      %Handler{sensitive_state: true} = state -> %Handler{state | handler_state: :redacted}
+      state -> state
+    end)
+    |> redact_status(:message, fn
+      # The label keeps a list of numbers from being printed as characters.
+      {:events, events} when is_list(events) ->
+        {:events, for(%{event_number: number} <- events, do: {:event_number, number})}
+
+      message ->
+        message
+    end)
+    |> redact_status(:log, fn _log -> [] end)
   end
 
-  def format_status(status), do: status
+  defp redact_status(status, key, redact) do
+    case status do
+      %{^key => value} -> %{status | key => redact.(value)}
+      %{} -> status
+    end
+  end
 
   defp handle_event(event, context \\ %{}, handler)
 
