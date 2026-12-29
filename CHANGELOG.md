@@ -4,7 +4,7 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
-- A reader's crash report shows the numbers of the events in its last delivery, not the events, as an aggregate's leaves out its command. Nothing is required.
+- A reader's crash report, and `:sys.get_status/1`, show the numbers of the events in its last delivery, in its batch buffer and behind a pending retry, not the events, as an aggregate's leaves out its command. `handler_state` is shown as before. Nothing is required.
 
 ## 0.10.5 (2026-12-18)
 

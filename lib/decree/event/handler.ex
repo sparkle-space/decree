@@ -2153,29 +2153,43 @@ defmodule Decree.Event.Handler do
     end
   end
 
-  # `:sys.get_status/1` and a crash report print this. The last message is a delivery of whole
-  # events, so only their numbers are shown, as an aggregate's command is left out. On an exit
-  # or a throw, no other line says which events the reader was given. A pending `retry_wait` is
-  # shown as it stands: it holds no handler state, only refs, closures (printed without what
-  # they capture), and `RecordedEvent`s and `{:events, _}` messages that are never decrypted, so
-  # a personal field in them is ciphertext.
+  # `:sys.get_status/1` and a crash report print this. The last message can be a delivery of
+  # whole events, and a `batch_buffer` and a pending `retry_wait` hold them too, so only the
+  # events' numbers are shown, as an aggregate's command is left out. On an exit or a throw, no
+  # other line says which events the reader was given. The rest of a `retry_wait` is refs and a
+  # closure, printed without what it captures.
   @doc false
   @impl GenServer
   def format_status(status) do
     status
-    |> redact_status(:state, fn
-      %Handler{sensitive_state: true} = state -> %Handler{state | handler_state: :redacted}
-      state -> state
-    end)
-    |> redact_status(:message, fn
-      # The label keeps a list of numbers from being printed as characters.
-      {:events, events} when is_list(events) ->
-        {:events, for(%{event_number: number} <- events, do: {:event_number, number})}
-
-      message ->
-        message
-    end)
+    |> redact_status(:state, &shown_state/1)
+    |> redact_status(:message, &shown_message/1)
     |> redact_status(:log, fn _log -> [] end)
+  end
+
+  defp shown_state(%Handler{} = state) do
+    %Handler{batch_buffer: buffer, retry_wait: retry_wait, sensitive_state: sensitive?} = state
+
+    %Handler{
+      state
+      | handler_state: if(sensitive?, do: :redacted, else: state.handler_state),
+        batch_buffer: buffer && event_numbers(buffer),
+        retry_wait: retry_wait && shown_retry_wait(retry_wait)
+    }
+  end
+
+  defp shown_state(state), do: state
+
+  defp shown_retry_wait(%{rest: rest, deferred: deferred} = retry_wait) do
+    %{retry_wait | rest: event_numbers(rest), deferred: Enum.map(deferred, &shown_message/1)}
+  end
+
+  defp shown_message({:events, events}) when is_list(events), do: {:events, event_numbers(events)}
+  defp shown_message(message), do: message
+
+  # The label keeps a list of numbers from being printed as characters.
+  defp event_numbers(events) do
+    for %{event_number: number} <- events, do: {:event_number, number}
   end
 
   defp redact_status(status, key, redact) do
