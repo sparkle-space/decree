@@ -85,6 +85,27 @@ defmodule Decree.Store.Storage.QueryPlanTest do
       end
     end
 
+    # A decision's whole read (sparklespace#11193): `bounded` adds one count of the bodied hits,
+    # an init plan, and leaves the probes, the grouping and the fetch as the positioned read
+    # plans them.
+    test "is index-bound when bounded, groups by a sorted aggregate and sorts no wide row",
+         context do
+      items = [[tags: ["broad"]], [tags: ["tag-2"]]]
+
+      for counter <- [false, true],
+          direction <- [:forward, :backward],
+          narrow <- [nil, {:with_stream, ["type-1"]}, {:without_stream, ["type-1"]}] do
+        plan = explain(context, items, direction, "tag-1", [1], [1], counter, narrow, true, true)
+
+        label = inspect({counter, direction, narrow})
+
+        assert_no_seq_scan(plan, ["event_tags", "event_types", "stream_events"])
+        assert_live_event_check(plan)
+        assert_sorted_grouping(plan, [1], label)
+        assert_no_wide_sort(plan, label)
+      end
+    end
+
     # Half the store's events carry `broad`, so the read groups 20,000 positions. Grouped by a
     # hash, positions in their thousands spill at any `work_mem` short of hundreds of MB, as
     # the planner budgets each `array_agg` group at an allocation block; a sorted aggregate
@@ -705,7 +726,8 @@ defmodule Decree.Store.Storage.QueryPlanTest do
          positioned \\ [],
          counter \\ false,
          narrow \\ nil,
-         verbose \\ false
+         verbose \\ false,
+         bounded \\ false
        ) do
     %{plan_conn: conn, schema: schema} = context
 
@@ -717,10 +739,25 @@ defmodule Decree.Store.Storage.QueryPlanTest do
         {fetch, wide_types} -> {fetch, [wide_types]}
       end
 
+    # Through `apply/3` when bounded, so this file compiles against a reader with no bounded
+    # form.
     statement =
-      schema
-      |> Reader.Query.read_query_statement(direction, positioned != [], counter, fetch)
-      |> IO.iodata_to_binary()
+      if bounded do
+        Reader.Query
+        |> apply(:read_query_statement, [
+          schema,
+          direction,
+          positioned != [],
+          counter,
+          fetch,
+          true
+        ])
+        |> IO.iodata_to_binary()
+      else
+        schema
+        |> Reader.Query.read_query_statement(direction, positioned != [], counter, fetch)
+        |> IO.iodata_to_binary()
+      end
 
     bound = if direction == :forward, do: 0, else: 9_223_372_036_854_775_807
 

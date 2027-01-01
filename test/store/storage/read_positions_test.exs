@@ -128,6 +128,155 @@ defmodule Decree.Store.Storage.ReadPositionsTest do
     end
   end
 
+  # A decision's whole read (sparklespace#11193). `read_query/2`'s internal `bounded:` is the
+  # positioned read while its bodied matches stay under `count`, and, in the same statement,
+  # the positions read once they reach it.
+  describe "a bounded read" do
+    test "under its count answers the positioned read" do
+      for direction <- [:forward, :backward], counter <- [false, true] do
+        opts = [direction: direction, count: 100, deletion_counter: counter] ++ @positioned
+        {:ok, %ReadResult{} = released} = EventStore.read_query(@items, opts)
+        {:ok, %ReadResult{} = bounded} = EventStore.read_query(@items, [bounded: true] ++ opts)
+
+        assert released.events != []
+        assert %ReadResult{bounded | read_at: nil} == %ReadResult{released | read_at: nil}
+        assert Map.get(bounded, :positions) == nil
+
+        # One more than its bodied matches is still under it.
+        n = length(released.events)
+        opts = Keyword.put(opts, :count, n + 1)
+        {:ok, %ReadResult{} = one_more} = EventStore.read_query(@items, [bounded: true] ++ opts)
+
+        assert one_more.events == released.events
+        assert Map.get(one_more, :positions) == nil
+      end
+    end
+
+    test "at its count answers the positions read, with no event" do
+      {:ok, %ReadResult{events: events}} = EventStore.read_query(@items, @positioned)
+      n = length(events)
+
+      for direction <- [:forward, :backward], counter <- [false, true], count <- [n, 3, 1] do
+        opts = [direction: direction, count: count, deletion_counter: counter] ++ @positioned
+        assert_cut(opts)
+      end
+    end
+
+    test "at its count deserializes nothing, so an unknown type at a bodied position does not raise" do
+      append("four", [event("unknown", ["order:1"])])
+
+      assert_raise UnknownEventTypeError, fn -> EventStore.read_query(@items, @positioned) end
+
+      {:ok, %ReadResult{} = positions} =
+        EventStore.read_query(@items, [positions_only: true] ++ @positioned)
+
+      count = length(Map.fetch!(positions, :positions))
+
+      {:ok, %ReadResult{} = cut} =
+        EventStore.read_query(@items, [bounded: true, count: count] ++ @positioned)
+
+      assert cut.events == []
+      assert 16 in Map.fetch!(cut, :positions)
+    end
+
+    test "at its count drops a hit whose `$all` row has no original stream, as the positions read does",
+         %{observer: observer, schema: schema} do
+      {:ok, %ReadResult{events: events}} = EventStore.read_query(@items, @positioned)
+      n = length(events)
+
+      orphan(observer, schema, [2, 4, 8])
+
+      for direction <- [:forward, :backward] do
+        positions = assert_cut(direction: direction, count: n)
+
+        refute Enum.any?(positions, &(&1 in [2, 4]))
+      end
+    end
+
+    test "answers the head alone on an empty match" do
+      items = [[tags: ["order:none"]], [tags: ["command:none"]], [tags: ["tag_index:none"]]]
+      opts = [command_tag: "command:none", tag_items: [1, 2], position_items: [2]]
+
+      {:ok, %ReadResult{} = answer} = EventStore.read_query(items, [bounded: true] ++ opts)
+
+      assert answer.events == []
+      assert Map.get(answer, :positions) == nil
+      assert answer.after == 15
+    end
+
+    test "is a statement of the store's schema only" do
+      for direction <- [:forward, :backward], counter <- [false, true], stream <- [nil, true] do
+        narrow = if stream, do: :with_stream
+
+        rendered =
+          Reader.Query
+          |> apply(:read_query_statement, [
+            "custom_schema",
+            direction,
+            true,
+            counter,
+            narrow,
+            true
+          ])
+          |> IO.iodata_to_binary()
+
+        assert rendered =~ "cut AS MATERIALIZED"
+        assert rendered =~ ~s("custom_schema".stream_events)
+        assert rendered =~ ~s("custom_schema".event_tags)
+        refute rendered =~ "public"
+      end
+    end
+
+    test "renders the released statement without `bounded`" do
+      for direction <- [:forward, :backward],
+          positioned <- [false, true],
+          counter <- [false, true] do
+        released = Reader.Query.read_query_statement("public", direction, positioned, counter)
+
+        off =
+          apply(Reader.Query, :read_query_statement, [
+            "public",
+            direction,
+            positioned,
+            counter,
+            nil,
+            false
+          ])
+
+        assert IO.iodata_to_binary(off) == IO.iodata_to_binary(released)
+        refute IO.iodata_to_binary(off) =~ "cut"
+      end
+    end
+
+    test "raises without `position_items`, before any statement" do
+      assert_raise ArgumentError, ~r/`:bounded` with `:position_items`/, fn ->
+        EventStore.read_query(@items, bounded: true, command_tag: @command, tag_items: [1, 2])
+      end
+    end
+  end
+
+  describe "a store whose configuration names `bounded:`" do
+    test "reads every event: only the call's own option bounds the read" do
+      opts = [count: 1] ++ @positioned
+      {:ok, %ReadResult{} = released} = EventStore.read_query(@items, opts)
+
+      stop_supervised!(TestEventStore)
+
+      start_supervised!(
+        {TestEventStore,
+         deletable: @deletable,
+         enable_hard_deletes: true,
+         serializer: KnownSerializer,
+         bounded: true}
+      )
+
+      {:ok, %ReadResult{} = full} = EventStore.read_query(@items, opts)
+
+      assert %ReadResult{full | read_at: nil} == %ReadResult{released | read_at: nil}
+      assert full.events != []
+    end
+  end
+
   describe "a store whose configuration names `positions_only:`" do
     test "reads every event: only the call's own option reads positions only" do
       {:ok, %ReadResult{} = released} = EventStore.read_query(@items, @positioned)
@@ -310,6 +459,25 @@ defmodule Decree.Store.Storage.ReadPositionsTest do
     assert Map.get(released, :positions) == nil, label
 
     positions
+  end
+
+  # Reads the items bounded at a count its bodied matches reach, and positions only, and
+  # asserts the two answers are the same. Answers the positions.
+  defp assert_cut(opts) do
+    opts = opts ++ @positioned
+
+    {:ok, %ReadResult{} = cut} = EventStore.read_query(@items, [bounded: true] ++ opts)
+
+    {:ok, %ReadResult{} = positions} =
+      EventStore.read_query(@items, [positions_only: true] ++ opts)
+
+    label = inspect(opts)
+
+    assert cut.events == [], label
+    assert is_list(Map.fetch!(cut, :positions)), label
+    assert %ReadResult{cut | read_at: nil} == %ReadResult{positions | read_at: nil}, label
+
+    Map.fetch!(cut, :positions)
   end
 
   defp read_bodies(positions, opts \\ []),
