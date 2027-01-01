@@ -1175,9 +1175,9 @@ defmodule Decree.Decision.DispatchTest do
       refute Keyword.has_key?(again, :bounded)
     end
 
-    # A `followup_query/3` read is bounded too: once its own matches reach `max_events + 1`
-    # it answers their positions and no event, and the two reads' positions, each counted
-    # once, refuse as their events would.
+    # A `followup_query/3` read is bounded too: once its matches reach what is left of
+    # `max_events + 1` after the first read's events, it answers their positions and no
+    # event, and the two reads' positions, each counted once, refuse as their events would.
     test "a follow-up over it refuses on the bounded second read's positions" do
       scope = scope()
       other = scope()
@@ -1195,13 +1195,48 @@ defmodule Decree.Decision.DispatchTest do
       assert [first, second] = read_query_opts()
       assert Keyword.fetch!(first, :bounded) == true
       assert Keyword.fetch!(second, :bounded) == true
-      assert Keyword.fetch!(second, :count) == 13
+      assert Keyword.fetch!(second, :count) == 12
 
-      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 14, limit: 12},
+      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 13, limit: 12},
                        %{bound: :events}}
 
       assert_received {:telemetry, [:decree, :decision, :read],
-                       %{matched_events: 14, fold_time: 0}, _metadata}
+                       %{matched_events: 13, fold_time: 0}, _metadata}
+    end
+
+    # Each read fits the bound alone and their union does not: the second read is cut at
+    # what the first left, so an event of a type this release does not know in it is never
+    # deserialized, and the refusal is the bound's.
+    test "a follow-up within it alone, over it with the first read, reads no event of its own" do
+      scope = scope()
+      other = scope()
+      unknown = "Elixir.Decree.DecisionFixtures.FromANewerRelease"
+
+      seed_claims(scope, 1)
+      for _ <- 1..11, do: seed(%Released{scope: other}, ["scope:" <> other])
+
+      :ok =
+        EventStore.append_to_stream(App, "other-" <> UUID.uuid4(), :any_version, [
+          %EventData{
+            event_type: unknown,
+            data: %{"note" => "newer"},
+            metadata: %{},
+            tags: ["scope:" <> other]
+          }
+        ])
+
+      followup = [types: [Atom.to_string(Released), unknown], tags: ["scope:" <> other]]
+      command = scripted([scope: scope, followup: fn _c, _t, _e -> [followup] end], Tight)
+
+      attach_telemetry([@read_query])
+
+      assert {:error, :decision_query_too_large} = App.dispatch(command)
+
+      assert [_first, second] = read_query_opts()
+      assert Keyword.fetch!(second, :count) == 12
+
+      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 13, limit: 12},
+                       %{bound: :events}}
     end
 
     test "a follow-up at it on the count, with a counted hit dropped after it, reads it again" do
@@ -1210,7 +1245,7 @@ defmodule Decree.Decision.DispatchTest do
       other = scope()
 
       seed_claims(scope, 1)
-      [orphaned | _] = for _ <- 1..13, do: seed(%Released{scope: other}, ["scope:" <> other])
+      [orphaned | _] = for _ <- 1..12, do: seed(%Released{scope: other}, ["scope:" <> other])
       drop_original_stream(orphaned)
 
       released = [types: [Atom.to_string(Released)], tags: ["scope:" <> other]]
@@ -1231,7 +1266,7 @@ defmodule Decree.Decision.DispatchTest do
       attach_telemetry([@read_query])
 
       assert :ok = App.dispatch(command)
-      assert_received {:state, 13}
+      assert_received {:state, 12}
 
       assert [_first, bounded, again] = read_query_opts()
       assert Keyword.fetch!(bounded, :bounded) == true
