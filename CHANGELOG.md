@@ -4,7 +4,7 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
-- **Fixed: a store or an application that restarts at a bad moment no longer makes every store, or every application, in the node unfindable.** When a store restarted and was associated again under its name before `Decree.Store.Config.Store` had handled the old process's exit, the registry crashed and lost its table; each store and application is registered only when it starts, so reads and writes failed with "could not lookup … because it was not started or it does not exist" until it started again. `Decree.Application.Config` had the same fault for applications. The old process's exit now removes its entry only while the entry is still that process's. Nothing in the API or the store schema changes.
+- **Fixed: a store or an application that restarts at a bad moment no longer makes every store, or every application, in the node unfindable.** When a store restarted and was registered again under its name before decree's store registry had handled the old process's exit, the registry crashed and lost its table; each store is registered only when it starts, so reads and writes failed with "could not lookup … because it was not started or it does not exist" until it started again. The registry of applications had the same fault. The old process's exit now removes its entry only while the entry is still that process's. Nothing in the API or the store schema changes.
 
 ## 0.10.6 (2026-12-29)
 
