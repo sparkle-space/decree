@@ -1318,6 +1318,22 @@ defmodule Decree.Decision.PagedFoldTest do
 
       assert spans(App).queries == 0
     end
+
+    # `bounded:` is internal to a decision's whole read (sparklespace#11193): the facade reads
+    # every match with its event.
+    test "refuses `bounded:`, and sends nothing" do
+      start!(App)
+
+      items = [[types: [PagedFoldFixtures.claimed()], tags: ["scope:" <> scope()]]]
+
+      for value <- [true, false] do
+        assert_raise ArgumentError, ~r/`:bounded`/, fn ->
+          EventStore.read_query(App, items, bounded: value, position_items: [0])
+        end
+      end
+
+      assert spans(App).queries == 0
+    end
   end
 
   # The option keys `StrictStore.read_query/2` has been sent since the last call.

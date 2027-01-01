@@ -235,12 +235,14 @@ defmodule Decree.Store.Streams.Stream do
     {count, opts} = Keyword.pop(opts, :count)
     {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
     {positions_only, opts} = Keyword.pop(opts, :positions_only, false)
+    {bounded, opts} = Keyword.pop(opts, :bounded, false)
     narrow = opts |> Keyword.fetch(:narrow) |> validate_narrow()
     opts = Keyword.delete(opts, :narrow)
 
     count = validate_count(count)
     counter = validate_deletion_counter(counter)
     positions_only = validate_positions_only(positions_only, position_items)
+    bounded = validate_bounded(bounded, position_items)
 
     with {:ok, query} <- Query.compile(items),
          :ok <- validate_deletable(query, opts),
@@ -250,6 +252,7 @@ defmodule Decree.Store.Streams.Stream do
       opts = Keyword.merge(opts, position_items: position_items, deletion_counter: counter)
       opts = if narrow, do: Keyword.put(opts, :narrow, narrow), else: opts
       opts = if positions_only, do: Keyword.put(opts, :positions_only, true), else: opts
+      opts = if bounded, do: Keyword.put(opts, :bounded, true), else: opts
 
       read_query_storage(conn, query, direction, bound, count, command_tag, tag_items, opts)
     end
@@ -947,6 +950,20 @@ defmodule Decree.Store.Streams.Stream do
       message:
         "expected `:narrow` to be `[stream: boolean, wide_types: [String.t()]]`, got: " <>
           inspect(invalid)
+  end
+
+  # `bounded:` is internal, a decision's whole read's: past `count - 1` bodied matches the read
+  # answers their positions and no event. It reads the positioned form alone.
+  defp validate_bounded(false, _position_items), do: false
+  defp validate_bounded(true, [_item | _items]), do: true
+
+  defp validate_bounded(true, _position_items) do
+    raise ArgumentError, message: "expected `:bounded` with `:position_items`"
+  end
+
+  defp validate_bounded(invalid, _position_items) do
+    raise ArgumentError,
+      message: "expected `:bounded` to be a boolean, got: " <> inspect(invalid)
   end
 
   # `positions_only:` is internal, a paged fold's, and reads the positioned form alone.

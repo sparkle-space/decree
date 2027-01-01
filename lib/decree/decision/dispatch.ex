@@ -784,9 +784,10 @@ defmodule Decree.Decision.Dispatch do
 
   defp reads(%__MODULE__{} = dispatch, first, started) do
     with {:ok, read} <- first,
-         {:ok, result} <- read_query(dispatch, read),
+         {:ok, result} <- read_query(dispatch, read, bounded_read(dispatch)),
          merged = Read.first(read, result),
          :ok <- within_events(dispatch, merged, [read], started),
+         {:ok, merged} <- uncut(dispatch, read, merged, started),
          {:ok, merged, reads, answers} <- second_read(dispatch, merged, read, started),
          tags = framework_tags(merged),
          :ok <- check_tag_index(dispatch, merged, reads, tags),
@@ -889,16 +890,41 @@ defmodule Decree.Decision.Dispatch do
                {:ok, read} <- bounded(dispatch, [first], read) do
             reads = [first, read]
 
-            with {:ok, result} <- read_query(dispatch, read),
-                 :ok <- no_new_command_match(merged, read, result) do
-              merged = Read.merge(merged, read, result)
-
-              with :ok <- within_events(dispatch, merged, reads, started) do
-                {:ok, merged, reads, answers}
-              end
+            with {:ok, result} <- read_query(dispatch, read, bounded_read(dispatch)),
+                 :ok <- no_new_command_match(merged, read, result),
+                 {:ok, merged} <- second_merged(dispatch, merged, read, result, reads, started) do
+              {:ok, merged, reads, answers}
             end
           end
       end
+    end
+  end
+
+  # The first read and the second together, checked on `max_events` as one read. A bounded
+  # second read that reached `max_events + 1` answered its positions and no event: the two
+  # reads' positions, each counted once, then refuse as a read of their events would. When the
+  # check dropped counted hits and they pass, the second read is sent again without `bounded:`
+  # and checked, its command matches included, on what it answered.
+  defp second_merged(dispatch, merged, read, %ReadResult{positions: nil} = result, reads, started) do
+    merged = Read.merge(merged, read, result)
+
+    with :ok <- within_events(dispatch, merged, reads, started), do: {:ok, merged}
+  end
+
+  defp second_merged(dispatch, %Merged{} = merged, read, %ReadResult{} = result, reads, started) do
+    union =
+      merged.events
+      |> Enum.map(& &1.event_number)
+      |> Enum.concat(result.positions)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    counted = %Merged{Read.merge(merged, read, result) | positions: union}
+
+    with :ok <- within_events(dispatch, counted, reads, started),
+         {:ok, result} <- read_query(dispatch, read),
+         :ok <- no_new_command_match(merged, read, result) do
+      second_merged(dispatch, merged, read, result, reads, started)
     end
   end
 
@@ -930,7 +956,9 @@ defmodule Decree.Decision.Dispatch do
   # A matched event of a type this release does not know refuses the dispatch with
   # `{:error, :unknown_event_type}`: nothing is decided on a read that cannot be folded. A fact
   # only the index item matched has no body to deserialize, so its type never refuses.
-  defp read_query(%__MODULE__{command_tag: nil} = dispatch, %Read{items: items} = read) do
+  defp read_query(dispatch, read, extra \\ [])
+
+  defp read_query(%__MODULE__{command_tag: nil} = dispatch, %Read{items: items} = read, extra) do
     %__MODULE__{application: application, bounds: bounds} = dispatch
 
     EventStore.read_query_narrow(
@@ -940,14 +968,14 @@ defmodule Decree.Decision.Dispatch do
         count: bounds.max_events + 1,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ],
+      ] ++ extra,
       dispatch.narrow
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
   end
 
-  defp read_query(%__MODULE__{} = dispatch, %Read{items: items} = read) do
+  defp read_query(%__MODULE__{} = dispatch, %Read{items: items} = read, extra) do
     %__MODULE__{application: application, bounds: bounds, command_tag: command_tag} = dispatch
 
     EventStore.read_query_narrow(
@@ -958,12 +986,48 @@ defmodule Decree.Decision.Dispatch do
         command_tag: command_tag,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch),
+      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch) ++ extra,
       read_narrow(dispatch)
     )
   rescue
     _error in UnknownEventTypeError -> {:error, :unknown_event_type}
   end
+
+  # A whole read's first read is bounded (sparklespace#11193): in the one statement that reads
+  # it, the store counts the bodied matches, cut at `max_events + 1` as ever, and when they
+  # reach it answers their positions and no event. So a query over `max_events` refuses on
+  # those positions with the same log, `[:decree, :decision, :refused]` and
+  # `[:decree, :decision, :read]` (`fold_time: 0`) as before, and pays for no event. A read
+  # within the bound is the statement's released read, with the same events in the same
+  # order, in one snapshot as before. Only on a store module that takes a paged fold's
+  # internal options, as `bounded:` is one of them; on any other the read is checked on what
+  # it answered, as before. A paged attempt's positions read is its own count. A second read is
+  # bounded too (`second_merged/6`); an extension is checked on what it answered.
+  defp bounded_read(%__MODULE__{paged_read: nil, application: application}) do
+    if EventStore.paged_read?(application), do: [bounded: true], else: []
+  end
+
+  defp bounded_read(%__MODULE__{}), do: []
+
+  # A bounded read answers positions only when its bodied hits reached `max_events + 1`. A
+  # hit whose `$all` row has no original stream is dropped after that count, as the read drops
+  # it, so the positions may be fewer and pass: then the events are read as without `bounded`.
+  # It is checked on what it answered, as any read.
+  defp uncut(
+         %__MODULE__{paged_read: nil} = dispatch,
+         %Read{} = read,
+         %Merged{positions: cut},
+         started
+       )
+       when is_list(cut) do
+    with {:ok, result} <- read_query(dispatch, read),
+         merged = Read.first(read, result),
+         :ok <- within_events(dispatch, merged, [read], started) do
+      {:ok, merged}
+    end
+  end
+
+  defp uncut(%__MODULE__{}, _read, %Merged{} = merged, _started), do: {:ok, merged}
 
   # A paged attempt's positions read, on its transaction's connection. It fetches no event, so
   # it takes no `narrow:`; its pages do.

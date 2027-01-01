@@ -17,6 +17,7 @@ defmodule Decree.Decision.DispatchTest do
   }
 
   alias Decree.Event.Append
+  alias Decree.EventStore.EventData
   alias Decree.Registration
 
   @read_query [:decree, :event_store, :read_query, :start]
@@ -1015,6 +1016,40 @@ defmodule Decree.Decision.DispatchTest do
       for _ <- 1..count, do: seed(%Claimed{scope: scope}, ["scope:" <> scope])
     end
 
+    # Leaves the `$all` row at `position` with no original stream, as the reads' check drops.
+    defp drop_original_stream(position) do
+      {:ok, conn} =
+        Decree.FrameworkStorage.config()
+        |> Decree.Store.Config.default_postgrex_opts()
+        |> Postgrex.start_link()
+
+      try do
+        {:ok, _} =
+          Postgrex.transaction(conn, fn tx ->
+            # Replica mode fires no trigger, so the update is let through.
+            Postgrex.query!(tx, "SET LOCAL session_replication_role = replica", [])
+
+            Postgrex.query!(
+              tx,
+              "UPDATE stream_events SET original_stream_id = NULL " <>
+                "WHERE stream_id = 0 AND stream_version = $1",
+              [position]
+            )
+          end)
+      after
+        GenServer.stop(conn)
+      end
+    end
+
+    # The options of every store read sent so far, in order.
+    defp read_query_opts do
+      receive do
+        {:telemetry, @read_query, _measurements, %{opts: opts}} -> [opts | read_query_opts()]
+      after
+        0 -> []
+      end
+    end
+
     test "exactly at the bound passes" do
       command = scripted([], Tight)
 
@@ -1037,6 +1072,174 @@ defmodule Decree.Decision.DispatchTest do
 
       assert_received {:telemetry, [:decree, :decision, :refused], %{value: ^value, limit: 12},
                        %{bound: :events}}
+    end
+
+    # A whole read is bounded (sparklespace#11193): in its one statement the store answers
+    # positions and no event once the bodied matches reach `max_events + 1`, so a query over
+    # the bound pays for no event and refuses on those positions.
+    test "over it, refuses on the bounded read's positions, in one read" do
+      command = scripted([], Tight)
+
+      seed_claims(command.scope, 15)
+      attach_telemetry([@read_query])
+
+      assert {:error, :decision_query_too_large} = App.dispatch(command)
+
+      assert [opts] = read_query_opts()
+      assert Keyword.fetch!(opts, :bounded) == true
+      assert Keyword.fetch!(opts, :count) == 13
+
+      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 13, limit: 12},
+                       %{bound: :events}}
+
+      assert_received {:telemetry, [:decree, :decision, :read],
+                       %{matched_events: 13, fold_time: 0}, %{attempt: 1, paged: false}}
+    end
+
+    # Over the bound the read answers no event, so an event of a type this release does not
+    # know in the first `max_events + 1` is never deserialized: the refusal is the bound's.
+    test "over it, refuses on the bound before an unknown type in the read is deserialized" do
+      scope = scope()
+      unknown = "Elixir.Decree.DecisionFixtures.FromANewerRelease"
+
+      :ok =
+        EventStore.append_to_stream(App, "other-" <> UUID.uuid4(), :any_version, [
+          %EventData{
+            event_type: unknown,
+            data: %{"note" => "newer"},
+            metadata: %{},
+            tags: ["scope:" <> scope]
+          }
+        ])
+
+      seed_claims(scope, 12)
+
+      query = fn _c, _t ->
+        [[types: [Atom.to_string(Claimed), unknown], tags: ["scope:" <> scope]]]
+      end
+
+      assert {:error, :decision_query_too_large} =
+               App.dispatch(scripted([scope: scope, query: query], Tight))
+    end
+
+    # Below the bound the bounded read is the read: every matched event, in position order,
+    # folded once, from one statement.
+    test "within it, folds every matched event in position order, from the one bounded read" do
+      test = self()
+      scope = scope()
+
+      notes = for n <- 1..12, do: "n#{n}"
+      for note <- notes, do: seed(%Claimed{scope: scope, claim_id: note}, ["scope:" <> scope])
+
+      attach_telemetry([@read_query])
+
+      admit = fn state, _command ->
+        send(test, {:state, state})
+        :ok
+      end
+
+      assert :ok = App.dispatch(scripted([scope: scope, admit: admit], Tight))
+
+      assert_received {:state, state}
+      assert Enum.map(state, & &1.claim_id) == notes
+
+      assert [opts] = read_query_opts()
+      assert Keyword.fetch!(opts, :bounded) == true
+
+      assert_received {:telemetry, [:decree, :decision, :read], %{matched_events: 12}, _metadata}
+    end
+
+    # A counted hit whose `$all` row has no original stream is dropped after the count, as
+    # the read drops it. Then the positions pass the bound, and the events are read as without
+    # `bounded:`, so the dispatch decides on the read it always had.
+    test "at it on the count, with a counted hit dropped after it, reads the events again" do
+      test = self()
+      command = scripted([], Tight)
+      scope = command.scope
+
+      [orphaned | _] = seed_claims(scope, 13)
+      drop_original_stream(orphaned)
+
+      attach_telemetry([@read_query])
+
+      admit = fn state, _command ->
+        send(test, {:state, length(state)})
+        :ok
+      end
+
+      assert :ok = App.dispatch(%{command | script: %{admit: admit}})
+      assert_received {:state, 12}
+
+      assert [bounded, again] = read_query_opts()
+      assert Keyword.fetch!(bounded, :bounded) == true
+      refute Keyword.has_key?(again, :bounded)
+    end
+
+    # A `followup_query/3` read is bounded too: once its own matches reach `max_events + 1`
+    # it answers their positions and no event, and the two reads' positions, each counted
+    # once, refuse as their events would.
+    test "a follow-up over it refuses on the bounded second read's positions" do
+      scope = scope()
+      other = scope()
+
+      seed_claims(scope, 1)
+      for _ <- 1..13, do: seed(%Released{scope: other}, ["scope:" <> other])
+
+      released = [types: [Atom.to_string(Released)], tags: ["scope:" <> other]]
+      command = scripted([scope: scope, followup: fn _c, _t, _e -> [released] end], Tight)
+
+      attach_telemetry([@read_query])
+
+      assert {:error, :decision_query_too_large} = App.dispatch(command)
+
+      assert [first, second] = read_query_opts()
+      assert Keyword.fetch!(first, :bounded) == true
+      assert Keyword.fetch!(second, :bounded) == true
+      assert Keyword.fetch!(second, :count) == 13
+
+      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 14, limit: 12},
+                       %{bound: :events}}
+
+      assert_received {:telemetry, [:decree, :decision, :read],
+                       %{matched_events: 14, fold_time: 0}, _metadata}
+    end
+
+    test "a follow-up at it on the count, with a counted hit dropped after it, reads it again" do
+      test = self()
+      scope = scope()
+
+      seed_claims(scope, 1)
+      [orphaned | _] = for _ <- 1..12, do: seed(%Released{scope: scope}, ["scope:" <> scope])
+      drop_original_stream(orphaned)
+
+      both = [
+        types: [Atom.to_string(Claimed), Atom.to_string(Released)],
+        tags: ["scope:" <> scope]
+      ]
+
+      # The second read matches the first read's claim and the 12: 13 reach the count, one is
+      # dropped by the check after it, and the claim is counted once, so 1 + 11 pass.
+      command =
+        scripted(
+          [
+            scope: scope,
+            followup: fn _c, _t, _e -> [both] end,
+            admit: fn state, _command ->
+              send(test, {:state, length(state)})
+              :ok
+            end
+          ],
+          Tight
+        )
+
+      attach_telemetry([@read_query])
+
+      assert :ok = App.dispatch(command)
+      assert_received {:state, 12}
+
+      assert [_first, bounded, again] = read_query_opts()
+      assert Keyword.fetch!(bounded, :bounded) == true
+      refute Keyword.has_key?(again, :bounded)
     end
 
     test "well over it, the read cut at the bound plus one, still refuses" do
@@ -1069,7 +1272,14 @@ defmodule Decree.Decision.DispatchTest do
           Tight
         )
 
+      attach_telemetry([@read_query])
+
       assert :ok = App.dispatch(command)
+
+      # Below the bound the two reads are the two statements: the follow-up, at
+      # `max_events + 1` of its own, never cuts on events the first read has too.
+      assert [_first, second] = read_query_opts()
+      assert Keyword.fetch!(second, :count) == 13
     end
 
     test "both reads together, over the bound, refuse" do
