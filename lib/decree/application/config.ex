@@ -51,8 +51,10 @@ defmodule Decree.Application.Config do
 
   @impl GenServer
   def handle_info({:DOWN, ref, _type, pid, _reason}, table) do
-    [[application]] = :ets.match(table, {:"$1", pid, ref, :_})
-    :ets.delete(table, application)
+    # Delete the entry only while it is still this process's. An application that
+    # restarts and is associated again before this `:DOWN` is handled has replaced the
+    # entry, and the new one stays.
+    :ets.match_delete(table, {:_, pid, ref, :_})
 
     {:noreply, table}
   end

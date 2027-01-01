@@ -4,6 +4,8 @@ decree follows [Semantic Versioning](https://semver.org). Until 1.0, a minor ver
 
 ## Unreleased
 
+- **Fixed: a store or an application that restarts at a bad moment no longer makes every store, or every application, in the node unfindable.** When a store restarted and was associated again under its name before `Decree.Store.Config.Store` had handled the old process's exit, the registry crashed and lost its table; each store and application is registered only when it starts, so reads and writes failed with "could not lookup … because it was not started or it does not exist" until it started again. `Decree.Application.Config` had the same fault for applications. The old process's exit now removes its entry only while the entry is still that process's. Nothing in the API or the store schema changes.
+
 ## 0.10.6 (2026-12-29)
 
 - A reader's crash report, and `:sys.get_status/1`, show the numbers of the events in its last delivery, in its batch buffer and behind a pending retry, not the events, as an aggregate's leaves out its command. `handler_state` is shown as before. Nothing is required.

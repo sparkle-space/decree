@@ -51,9 +51,10 @@ defmodule Decree.Store.Config.Store do
 
   @impl GenServer
   def handle_info({:DOWN, ref, _type, pid, _reason}, table) do
-    [[name]] = :ets.match(table, {:"$1", pid, ref, :_, :_})
-
-    :ets.delete(table, name)
+    # Delete the entry only while it is still this process's. A store that restarts
+    # and is associated again before this `:DOWN` is handled has replaced the entry,
+    # and the new one stays.
+    :ets.match_delete(table, {:_, pid, ref, :_, :_})
 
     {:noreply, table}
   end
