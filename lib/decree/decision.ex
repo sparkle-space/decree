@@ -689,8 +689,10 @@ defmodule Decree.Decision do
       inside the router's default dispatch timeout of 5,000 ms, when it read 10,001 events.
       On a store module made with `use Decree.Store` a read over the bound now answers its
       positions and no event, in the same statement, so a refusal costs its positions alone:
-      about 55 ms against about 140 ms at 10,000 on the host measured (sparklespace#11193); at
-      100,000 a dispatch took seconds and came within reach of that timeout. The events
+      about 55 ms against about 140 ms at 10,000 on the host measured (sparklespace#11193). A
+      `c:followup_query/3` read within the bound alone but over it with the first read, and an
+      incremental retry's extension, are still refused on the events they read. At 100,000 a
+      dispatch that read its events took seconds and came within reach of that timeout. The events
       measured needed no upcasting and carried no personal fields, so a fold that upcasts
       or decrypts costs more. The read takes no lock. A retry after a failed condition reads
       only past the kept read when it can (see "Incremental retry"), but it folds every
