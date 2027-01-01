@@ -27,7 +27,8 @@ defmodule Decree.Store.ReadResult do
       `after`, so of the same snapshot. `nil` when the read does not ask for it.
     - `positions` - `nil`. It is internal to a decision's paged fold (see "Paged fold" in
       `Decree.Decision`), whose read answers no event and the positions of the matches that
-      have one here, in order.
+      have one here, in order, and to a decision's bounded whole read, which answers the same
+      once its matches with an event reach `count`.
 
   """
 

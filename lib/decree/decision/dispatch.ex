@@ -784,7 +784,7 @@ defmodule Decree.Decision.Dispatch do
 
   defp reads(%__MODULE__{} = dispatch, first, started) do
     with {:ok, read} <- first,
-         {:ok, result} <- read_query(dispatch, read, bounded(dispatch)),
+         {:ok, result} <- read_query(dispatch, read, bounded_read(dispatch)),
          merged = Read.first(read, result),
          :ok <- within_events(dispatch, merged, [read], started),
          {:ok, merged} <- uncut(dispatch, read, merged, started),
@@ -890,16 +890,52 @@ defmodule Decree.Decision.Dispatch do
                {:ok, read} <- bounded(dispatch, [first], read) do
             reads = [first, read]
 
-            with {:ok, result} <- read_query(dispatch, read),
-                 :ok <- no_new_command_match(merged, read, result) do
-              merged = Read.merge(merged, read, result)
-
-              with :ok <- within_events(dispatch, merged, reads, started) do
-                {:ok, merged, reads, answers}
-              end
+            with {:ok, result} <- read_query(dispatch, read, second_bounded(dispatch, merged)),
+                 :ok <- no_new_command_match(merged, read, result),
+                 {:ok, merged} <- second_merged(dispatch, merged, read, result, reads, started) do
+              {:ok, merged, reads, answers}
             end
           end
       end
+    end
+  end
+
+  # The first read and the second together, checked on `max_events` as one read. A bounded
+  # second read that reached `max_events + 1` answered its positions and no event: the two
+  # reads' positions, each counted once, then refuse as a read of their events would. When the
+  # check dropped counted hits and they pass, the second read is sent again without `bounded:`
+  # and checked, its command matches included, on what it answered.
+  defp second_merged(dispatch, merged, read, %ReadResult{positions: nil} = result, reads, started) do
+    merged = Read.merge(merged, read, result)
+
+    with :ok <- within_events(dispatch, merged, reads, started), do: {:ok, merged}
+  end
+
+  defp second_merged(dispatch, %Merged{} = merged, read, %ReadResult{} = result, reads, started) do
+    union =
+      merged.events
+      |> Enum.map(& &1.event_number)
+      |> Enum.concat(result.positions)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    counted = %Merged{Read.merge(merged, read, result) | positions: union}
+
+    with :ok <- within_events(dispatch, counted, reads, started),
+         {:ok, result} <- read_query(dispatch, read),
+         :ok <- no_new_command_match(merged, read, result) do
+      second_merged(dispatch, merged, read, result, reads, started)
+    end
+  end
+
+  # A bounded second read is cut at what is left of `max_events + 1` once the first read's
+  # events are counted, so the two reads together pay for at most `max_events` events before
+  # a refusal. An event in both reads counts in each, so near the bound the second read may cut
+  # though their union passes: then `second_merged/6` counts the union and reads it again.
+  defp second_bounded(%__MODULE__{bounds: bounds} = dispatch, %Merged{} = merged) do
+    case bounded_read(dispatch) do
+      [] -> []
+      bounded -> [count: bounds.max_events + 1 - Read.matched_count(merged)] ++ bounded
     end
   end
 
@@ -940,10 +976,10 @@ defmodule Decree.Decision.Dispatch do
       application,
       items,
       [
-        count: bounds.max_events + 1,
+        count: Keyword.get(extra, :count, bounds.max_events + 1),
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ extra,
+      ] ++ Keyword.delete(extra, :count),
       dispatch.narrow
     )
   rescue
@@ -957,11 +993,11 @@ defmodule Decree.Decision.Dispatch do
       application,
       items,
       [
-        count: bounds.max_events + 1,
+        count: Keyword.get(extra, :count, bounds.max_events + 1),
         command_tag: command_tag,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch) ++ extra,
+      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch) ++ Keyword.delete(extra, :count),
       read_narrow(dispatch)
     )
   rescue
@@ -976,13 +1012,13 @@ defmodule Decree.Decision.Dispatch do
   # within the bound is the statement's released read, with the same events in the same
   # order, in one snapshot as before. Only on a store module that takes a paged fold's
   # internal options, as `bounded:` is one of them; on any other the read is checked on what
-  # it answered, as before. A paged attempt's positions read is its own count, and a second
-  # read or an extension is checked on what it answered.
-  defp bounded(%__MODULE__{paged_read: nil, application: application}) do
+  # it answered, as before. A paged attempt's positions read is its own count. A second read is
+  # bounded too (`second_merged/6`); an extension is checked on what it answered.
+  defp bounded_read(%__MODULE__{paged_read: nil, application: application}) do
     if EventStore.paged_read?(application), do: [bounded: true], else: []
   end
 
-  defp bounded(%__MODULE__{}), do: []
+  defp bounded_read(%__MODULE__{}), do: []
 
   # A bounded read answers positions only when its bodied hits reached `max_events + 1`. A
   # hit whose `$all` row has no original stream is dropped after that count, as the read drops

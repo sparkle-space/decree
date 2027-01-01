@@ -589,12 +589,14 @@ defmodule Decree.Decision do
   Where something fails, the attempt answers the first failure it meets, in its own order:
   `max_events` and step 3's index and activation checks on the positions, then
   `c:initial_state/0`, then page by page the page's read and decoding, then its upcasting,
-  then its fold. A whole read meets them in another order: it reads, decodes and upcasts every
-  event it reads, up to `max_events + 1`, before those checks, and folds only after them. So
-  where more than one thing would fail (a matched event of a type this release does not know,
-  a body that does not decode, a raise in a callback, one of those refusals), a paged attempt
-  can answer a different one of them than the same decision read whole. No failure appends
-  anything.
+  then its fold. A whole read meets them in another order: at or under `max_events` it reads,
+  decodes and upcasts every event it reads before step 3's checks, and folds only after them.
+  Over `max_events`, on a store module made with `use Decree.Store`, it refuses first, as a
+  paged attempt does: its one statement answers the positions and no event once they reach
+  `max_events + 1`, so nothing is decoded. So where more than one thing would fail (a matched
+  event of a type this release does not know, a body that does not decode, a raise in a
+  callback, an index or activation refusal), a paged attempt can answer a different one of
+  them than the same decision read whole. No failure appends anything.
 
   It costs a transaction on every attempt, a few milliseconds on a small read, so a decision
   whose reads stay small leaves it off. A paged attempt keeps no read, so it has no
@@ -683,8 +685,11 @@ defmodule Decree.Decision do
       the size measured: on the host measured, with every matched event's row read in full
       (as before a decision's read left out the columns its steps do not use), a dispatch
       reading 10,000 matched events took
-      about a quarter of a second with its fold, and one refused at the bound, which reads
-      10,001, about the same, inside the router's default dispatch timeout of 5,000 ms; at
+      about a quarter of a second with its fold, and one refused at the bound about the same,
+      inside the router's default dispatch timeout of 5,000 ms, when it read 10,001 events.
+      On a store module made with `use Decree.Store` a read over the bound now answers its
+      positions and no event, in the same statement, so a refusal costs its positions alone:
+      about 55 ms against about 140 ms at 10,000 on the host measured (sparklespace#11193); at
       100,000 a dispatch took seconds and came within reach of that timeout. The events
       measured needed no upcasting and carried no personal fields, so a fold that upcasts
       or decrypts costs more. The read takes no lock. A retry after a failed condition reads

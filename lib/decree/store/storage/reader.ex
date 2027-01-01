@@ -203,10 +203,6 @@ defmodule Decree.Store.Storage.Reader do
     }
   end
 
-  # A positions read's rows are `[head, read_at, items, command_row_found, stamp, tags,
-  # position, bare]`, an empty match one row with `nil` after `read_at`. Every match is
-  # answered as `map_rows_to_read_result/3` answers it, but for the event: a match that is not
-  # bare is one that read answers with an event, and its position is in `positions`.
   # A bounded read whose bodied matches reached `count`: its rows are the read's with no event,
   # so a bodied match is one some item other than a position item matched.
   defp map_rows_to_cut([[head, read_at | _row] | _rows] = rows, position_items) do
@@ -240,6 +236,10 @@ defmodule Decree.Store.Storage.Reader do
     }
   end
 
+  # A positions read's rows are `[head, read_at, items, command_row_found, stamp, tags,
+  # position, bare]`, an empty match one row with `nil` after `read_at`. Every match is
+  # answered as `map_rows_to_read_result/3` answers it, but for the event: a match that is not
+  # bare is one that read answers with an event, and its position is in `positions`.
   defp map_rows_to_positions([[head, read_at | _row] | _rows] = rows) do
     matches = Enum.filter(rows, fn [_head, _read_at, items | _row] -> items end)
 
