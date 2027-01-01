@@ -1272,7 +1272,14 @@ defmodule Decree.Decision.DispatchTest do
           Tight
         )
 
+      attach_telemetry([@read_query])
+
       assert :ok = App.dispatch(command)
+
+      # Below the bound the two reads are the two statements: the follow-up, at
+      # `max_events + 1` of its own, never cuts on events the first read has too.
+      assert [_first, second] = read_query_opts()
+      assert Keyword.fetch!(second, :count) == 13
     end
 
     test "both reads together, over the bound, refuse" do
