@@ -74,6 +74,15 @@
   the join to `streams` is a left join that matches a wide row only, and the inner join's
   check moves to the join to `events`, a non-`NULL` `original_stream_id`, which references
   `streams`, so the fetch drops exactly the hits the released one drops.
+
+  `bounded`, in the positioned form only, answers no event when the bodied hits reach `$7`:
+  `cut` counts them once, in the statement's snapshot, and when they are `$7` the fetch runs
+  for no hit and every bodied hit gets the bare hit's check instead, so the rows are the
+  positions, items, stamps and tags a positions read answers. A decision's read sends `$7` as
+  `max_events + 1`, so a read over the bound pays for its positions and no event, in the same
+  statement as a read under it, which fetches exactly what it fetches without `bounded`. Every
+  row then starts with `cut`'s answer, ahead of the counter, for the host to take off. Without
+  `bounded` the text is unchanged, byte for byte.
 --%>
 WITH head AS MATERIALIZED (
   SELECT stream_version AS position, clock_timestamp() AS read_at<%= if counter do %>,
@@ -110,7 +119,12 @@ hits AS (
   )
   ORDER BY position <%= order %>
 ),
-keyed AS (
+<%= if bounded do %>cut AS MATERIALIZED (
+  SELECT count(*) = $7::bigint AS over
+  FROM hits
+  WHERE NOT hits.bare
+),
+<% end %>keyed AS (
   SELECT hits.position, hits.items, hits.bare
   FROM hits
   ORDER BY hits.position <%= order %>
@@ -154,7 +168,8 @@ matches AS (
     FROM "<%= schema %>".stream_events se
     INNER JOIN "<%= schema %>".streams s ON s.stream_id = se.original_stream_id
     INNER JOIN "<%= schema %>".events e ON e.event_id = se.event_id
-<% end %>    WHERE NOT keyed.bare AND se.stream_id = 0 AND se.stream_version = keyed.position
+<% end %>    WHERE NOT keyed.bare AND se.stream_id = 0 AND se.stream_version = keyed.position<%= if bounded do %>
+      AND NOT (SELECT cut.over FROM cut)<% end %>
     OFFSET 0
   ) AS f ON true
   LEFT JOIN LATERAL (
@@ -173,7 +188,7 @@ matches AS (
     OFFSET 0
   ) AS t ON true
   WHERE CASE
-    WHEN keyed.bare THEN EXISTS (
+    WHEN keyed.bare<%= if bounded do %> OR (SELECT cut.over FROM cut)<% end %> THEN EXISTS (
       SELECT 1
       FROM "<%= schema %>".stream_events se
       WHERE se.stream_id = 0 AND se.stream_version = keyed.position
@@ -259,7 +274,8 @@ matches AS (
   ORDER BY keyed.position <%= order %>
 )
 <% end %>SELECT
-  <%= if counter do %>answer.deletion_counter,
+  <%= if bounded do %>answer.over,
+  <% end %><%= if counter do %>answer.deletion_counter,
   <% end %>answer.head_position,
   answer.read_at,
   answer.items,
@@ -278,14 +294,16 @@ matches AS (
   answer.created_at
 FROM (
   SELECT
-    <%= if counter do %>(SELECT head.deletion_counter FROM head) AS deletion_counter,
+    <%= if bounded do %>(SELECT cut.over FROM cut) AS over,
+    <% end %><%= if counter do %>(SELECT head.deletion_counter FROM head) AS deletion_counter,
     <% end %>(SELECT head.position FROM head) AS head_position,
     (SELECT head.read_at FROM head) AS read_at,
     matches.*
   FROM matches
   UNION ALL
   SELECT
-    <%= if counter do %>head.deletion_counter,
+    <%= if bounded do %>(SELECT cut.over FROM cut),
+    <% end %><%= if counter do %>head.deletion_counter,
     <% end %>head.position,
     head.read_at,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL

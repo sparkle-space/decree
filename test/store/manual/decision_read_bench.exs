@@ -56,7 +56,9 @@
 #           stream at `--bystander-rate` throughout, and its append latency is reported beside
 #           an idle baseline.
 #   refuse - the entity of `--refuse-size` events dispatched through each smaller bound: what a
-#           refusal with `:decision_query_too_large` costs, which is a read of `max_events + 1`.
+#           refusal with `:decision_query_too_large` costs. From the release that bounds a whole
+#           read (sparklespace#11193) it is one statement that counts `max_events + 1` positions
+#           and fetches no event; before it, a read of `max_events + 1` events.
 #   broad - per size B in `--broad-sizes`, a group of B events tagged `bgrp:<group>` of which
 #           `--broad-matched` also carry the target's `bent:` tag. One decision leads its item
 #           with the group tag (the index searches B hits, the later tag is checked on each), the

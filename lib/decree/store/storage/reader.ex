@@ -45,13 +45,17 @@ defmodule Decree.Store.Storage.Reader do
   in `wide_types` comes with its id, type and data, its stream's uuid only when `stream?`, and
   nil in every other field. With `opts`' `positions_only: true` and `position_items`, the
   same read with no event: `events` is `[]` and `positions` the matches that read answers
-  with an event, in order.
+  with an event, in order. With `opts`' `bounded: true` and `position_items`, the same read,
+  but when its bodied matches reach `count` it answers them as a positions read does, with no
+  event, in the same statement: `positions` is then a list, and nil otherwise.
   """
   def read_query(conn, query, direction, bound, count, command_tag, tag_items, opts) do
     {correlation_id_type, opts} = Keyword.pop(opts, :correlation_id_type, "uuid")
     {causation_id_type, opts} = Keyword.pop(opts, :causation_id_type, "uuid")
     counter? = Keyword.get(opts, :deletion_counter, false)
     positions_only? = Keyword.get(opts, :positions_only, false)
+    bounded? = Keyword.get(opts, :bounded, false) and not positions_only?
+    position_items = Keyword.get(opts, :position_items, [])
 
     case Reader.Query.read_query(
            conn,
@@ -66,6 +70,18 @@ defmodule Decree.Store.Storage.Reader do
       # The head comes from `$all`'s row, which every store has, so a read answers a row.
       {:ok, []} ->
         failed_to_read(@all_stream_id, :stream_not_found)
+
+      # `cut`'s answer leads every row, ahead of the counter.
+      {:ok, rows} when bounded? ->
+        {cut?, rows} = take_counter(rows)
+        {counter, rows} = if counter?, do: take_counter(rows), else: {nil, rows}
+
+        result =
+          if cut?,
+            do: map_rows_to_cut(rows, position_items),
+            else: map_rows_to_read_result(rows, correlation_id_type, causation_id_type)
+
+        {:ok, if(counter?, do: %ReadResult{result | deletion_counter: counter}, else: result)}
 
       {:ok, rows} when counter? ->
         {counter, rows} = take_counter(rows)
@@ -191,6 +207,39 @@ defmodule Decree.Store.Storage.Reader do
   # position, bare]`, an empty match one row with `nil` after `read_at`. Every match is
   # answered as `map_rows_to_read_result/3` answers it, but for the event: a match that is not
   # bare is one that read answers with an event, and its position is in `positions`.
+  # A bounded read whose bodied matches reached `count`: its rows are the read's with no event,
+  # so a bodied match is one some item other than a position item matched.
+  defp map_rows_to_cut([[head, read_at | _row] | _rows] = rows, position_items) do
+    matches = Enum.filter(rows, fn [_head, _read_at, items | _row] -> items end)
+
+    %ReadResult{
+      events: [],
+      after: head,
+      read_at: read_at,
+      command_stamps:
+        for [_head, _read_at, _items, true, stamp, _tags, position | _row] <- matches,
+            into: %{} do
+          {position, stamp}
+        end,
+      matched_items:
+        for [_head, _read_at, items, _found, _stamp, _tags, position | _row] <- matches,
+            into: %{} do
+          {position, Enum.sort(items)}
+        end,
+      tags:
+        for [_head, _read_at, _items, _found, _stamp, tags, position | _row] <- matches,
+            is_list(tags),
+            into: %{} do
+          {position, tags}
+        end,
+      positions:
+        for [_head, _read_at, items, _found, _stamp, _tags, position | _row] <- matches,
+            not Enum.all?(items, &(&1 in position_items)) do
+          position
+        end
+    }
+  end
+
   defp map_rows_to_positions([[head, read_at | _row] | _rows] = rows) do
     matches = Enum.filter(rows, fn [_head, _read_at, items | _row] -> items end)
 
@@ -330,6 +379,7 @@ defmodule Decree.Store.Storage.Reader do
       {counter, opts} = Keyword.pop(opts, :deletion_counter, false)
       {narrow, opts} = Keyword.pop(opts, :narrow)
       {positions_only, opts} = Keyword.pop(opts, :positions_only, false)
+      {bounded, opts} = Keyword.pop(opts, :bounded, false)
 
       deletable = Keyword.get(opts, :deletable, [])
       tag_kinds = Keyword.get(deletable, :tag_kinds, [])
@@ -372,7 +422,7 @@ defmodule Decree.Store.Storage.Reader do
           do_query(conn, statement, params ++ wide_types, opts)
 
         _items ->
-          statement = read_query_statement(schema, direction, true, counter, fetch)
+          statement = read_query_statement(schema, direction, true, counter, fetch, bounded)
 
           do_query(conn, statement, params ++ [position_items] ++ wide_types, opts)
       end
@@ -388,13 +438,16 @@ defmodule Decree.Store.Storage.Reader do
     # deletion counter in `head` and puts it first in every row. Without it the text is the
     # plain read's, byte for byte. `narrow`, `:with_stream` or `:without_stream`, renders the
     # narrow fetch, its wide types the parameter after the others: `$12` plain, `$13`
-    # positioned. With it nil the text is the released one, byte for byte.
+    # positioned. With it nil the text is the released one, byte for byte. `bounded`, in the
+    # positioned form only, answers the positions with no event when the bodied hits reach
+    # `$7`, and puts that answer first in every row. Without it the text is unchanged.
     def read_query_statement(
           schema,
           direction,
           positioned \\ false,
           counter \\ false,
-          narrow \\ nil
+          narrow \\ nil,
+          bounded \\ false
         ) do
       {op, order} = bound_and_order(direction)
 
@@ -414,7 +467,16 @@ defmodule Decree.Store.Storage.Reader do
 
       wide = if positioned, do: "$13::text[]", else: "$12::text[]"
 
-      Statements.read_query(schema, positions, order, positioned, counter, narrow, wide)
+      Statements.read_query(
+        schema,
+        positions,
+        order,
+        positioned,
+        counter,
+        narrow,
+        wide,
+        positioned and bounded
+      )
     end
 
     # The positioned form's positions with no body, its hits and its parameters the same, so

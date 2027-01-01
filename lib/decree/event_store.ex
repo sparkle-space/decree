@@ -140,12 +140,13 @@ defmodule Decree.EventStore do
 
   It takes no `narrow:`: every event is fetched in full, so an upcaster receives every key
   `Decree.Event.Upcaster` documents. `narrow:` in `opts` raises an `ArgumentError`, before any
-  statement. So does `positions_only:`, internal to a decision's paged fold: every match is
-  read with its event.
+  statement. So does `positions_only:`, internal to a decision's paged fold, and `bounded:`,
+  internal to a decision's whole read: every match is read with its event.
   """
   def read_query(application, items, opts \\ []) do
     refuse_narrow(opts)
     refuse_positions_only(opts)
+    refuse_bounded(opts)
 
     query_read(application, items, opts)
   end
@@ -291,6 +292,14 @@ defmodule Decree.EventStore do
         message:
           "Decree.EventStore.read_query/3 takes no `:positions_only`: every match is read " <>
             "with its event"
+    end
+  end
+
+  defp refuse_bounded(opts) do
+    if Keyword.has_key?(opts, :bounded) do
+      raise ArgumentError,
+        message:
+          "Decree.EventStore.read_query/3 takes no `:bounded`: every match is read with its event"
     end
   end
 

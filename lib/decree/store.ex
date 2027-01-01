@@ -734,12 +734,13 @@ defmodule Decree.Store do
         :position_items,
         :deletion_counter,
         :narrow,
-        :positions_only
+        :positions_only,
+        :bounded
       ]
       @accepted_overrides_stream_query [:direction, :from]
 
       # Options a read takes from the call alone, never from the store's configuration.
-      @call_only_read_options [:narrow, :positions_only]
+      @call_only_read_options [:narrow, :positions_only, :bounded]
 
       # `narrow:` is internal, and not part of `c:Decree.Store.read_query/2`'s contract or of
       # `t:read_query_option/0`: `Decree.EventStore.read_query_narrow/4` sends it for a
