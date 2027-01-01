@@ -1175,6 +1175,69 @@ defmodule Decree.Decision.DispatchTest do
       refute Keyword.has_key?(again, :bounded)
     end
 
+    # A `followup_query/3` read is bounded too: once its own matches reach `max_events + 1`
+    # it answers their positions and no event, and the two reads' positions, each counted
+    # once, refuse as their events would.
+    test "a follow-up over it refuses on the bounded second read's positions" do
+      scope = scope()
+      other = scope()
+
+      seed_claims(scope, 1)
+      for _ <- 1..13, do: seed(%Released{scope: other}, ["scope:" <> other])
+
+      released = [types: [Atom.to_string(Released)], tags: ["scope:" <> other]]
+      command = scripted([scope: scope, followup: fn _c, _t, _e -> [released] end], Tight)
+
+      attach_telemetry([@read_query])
+
+      assert {:error, :decision_query_too_large} = App.dispatch(command)
+
+      assert [first, second] = read_query_opts()
+      assert Keyword.fetch!(first, :bounded) == true
+      assert Keyword.fetch!(second, :bounded) == true
+      assert Keyword.fetch!(second, :count) == 13
+
+      assert_received {:telemetry, [:decree, :decision, :refused], %{value: 14, limit: 12},
+                       %{bound: :events}}
+
+      assert_received {:telemetry, [:decree, :decision, :read],
+                       %{matched_events: 14, fold_time: 0}, _metadata}
+    end
+
+    test "a follow-up at it on the count, with a counted hit dropped after it, reads it again" do
+      test = self()
+      scope = scope()
+      other = scope()
+
+      seed_claims(scope, 1)
+      [orphaned | _] = for _ <- 1..13, do: seed(%Released{scope: other}, ["scope:" <> other])
+      drop_original_stream(orphaned)
+
+      released = [types: [Atom.to_string(Released)], tags: ["scope:" <> other]]
+      # One of the second read's 12 is dropped by the count's check, so 1 + 11 pass.
+      command =
+        scripted(
+          [
+            scope: scope,
+            followup: fn _c, _t, _e -> [released] end,
+            admit: fn state, _command ->
+              send(test, {:state, length(state)})
+              :ok
+            end
+          ],
+          Tight
+        )
+
+      attach_telemetry([@read_query])
+
+      assert :ok = App.dispatch(command)
+      assert_received {:state, 13}
+
+      assert [_first, bounded, again] = read_query_opts()
+      assert Keyword.fetch!(bounded, :bounded) == true
+      refute Keyword.has_key?(again, :bounded)
+    end
+
     test "well over it, the read cut at the bound plus one, still refuses" do
       command = scripted([], Tight)
 
