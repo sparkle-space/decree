@@ -890,7 +890,7 @@ defmodule Decree.Decision.Dispatch do
                {:ok, read} <- bounded(dispatch, [first], read) do
             reads = [first, read]
 
-            with {:ok, result} <- read_query(dispatch, read, second_bounded(dispatch, merged)),
+            with {:ok, result} <- read_query(dispatch, read, bounded_read(dispatch)),
                  :ok <- no_new_command_match(merged, read, result),
                  {:ok, merged} <- second_merged(dispatch, merged, read, result, reads, started) do
               {:ok, merged, reads, answers}
@@ -925,17 +925,6 @@ defmodule Decree.Decision.Dispatch do
          {:ok, result} <- read_query(dispatch, read),
          :ok <- no_new_command_match(merged, read, result) do
       second_merged(dispatch, merged, read, result, reads, started)
-    end
-  end
-
-  # A bounded second read is cut at what is left of `max_events + 1` once the first read's
-  # events are counted, so the two reads together pay for at most `max_events` events before
-  # a refusal. An event in both reads counts in each, so near the bound the second read may cut
-  # though their union passes: then `second_merged/6` counts the union and reads it again.
-  defp second_bounded(%__MODULE__{bounds: bounds} = dispatch, %Merged{} = merged) do
-    case bounded_read(dispatch) do
-      [] -> []
-      bounded -> [count: bounds.max_events + 1 - Read.matched_count(merged)] ++ bounded
     end
   end
 
@@ -976,10 +965,10 @@ defmodule Decree.Decision.Dispatch do
       application,
       items,
       [
-        count: Keyword.get(extra, :count, bounds.max_events + 1),
+        count: bounds.max_events + 1,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ Keyword.delete(extra, :count),
+      ] ++ extra,
       dispatch.narrow
     )
   rescue
@@ -993,11 +982,11 @@ defmodule Decree.Decision.Dispatch do
       application,
       items,
       [
-        count: Keyword.get(extra, :count, bounds.max_events + 1),
+        count: bounds.max_events + 1,
         command_tag: command_tag,
         tag_items: read.framework_indexes,
         position_items: List.wrap(read.index_index)
-      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch) ++ Keyword.delete(extra, :count),
+      ] ++ deletion_counter(dispatch) ++ positions_only(dispatch) ++ extra,
       read_narrow(dispatch)
     )
   rescue
